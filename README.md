@@ -13,14 +13,26 @@ Uploads are limited to 20 MB and images to 40 million pixels. Outline extraction
 
 JPEG output flattens transparent areas onto white.
 
+## Run with Docker Compose
+
+```sh
+docker compose up --build -d
+```
+
+Open [http://localhost:8000](http://localhost:8000). The container exposes a `/health` endpoint for health checks.
+
+Stop the service with:
+
+```sh
+docker compose down
+```
+
 ## Run with Docker
 
 ```sh
 docker build -t pixelwork .
 docker run --rm -p 8000:8000 pixelwork
 ```
-
-Open [http://localhost:8000](http://localhost:8000). The container exposes a `/health` endpoint for health checks.
 
 ## Run locally
 
