@@ -1,0 +1,6 @@
+Flask>=3.0,<4.0
+CairoSVG>=2.7,<3.0
+gunicorn>=23.0,<24.0
+opencv-python-headless>=4.10,<5.0
+Pillow>=11.0,<13.0
+vtracer==1.0.0

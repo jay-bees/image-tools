@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f6f7f4">
+    <title>Pixelwork — Image tools</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Pixelwork home">
+        <span class="brand-mark" aria-hidden="true">p</span>
+        <span>pixelwork</span>
+      </a>
+      <div class="privacy-note"><span class="status-dot"></span> Files stay on this server</div>
+    </header>
+
+    <main>
+      <section class="intro">
+        <p class="eyebrow">A small toolbox for better images</p>
+        <h1>Make your images<br><span>work harder.</span></h1>
+        <p class="intro-copy">Convert, resize, and vectorize your images in a few clicks. No account, no fuss.</p>
+      </section>
+
+      <section class="workspace" aria-label="Image conversion tools">
+        <div class="tool-list" role="tablist" aria-label="Choose a tool">
+          <button class="tool-tab active" type="button" role="tab" id="tab-format" aria-selected="true" aria-controls="tool-panel" data-operation="format">
+            <span class="tool-icon">↗</span><span><strong>Convert format</strong><small>PNG, JPEG, WebP</small></span><span class="tab-arrow">→</span>
+          </button>
+          <button class="tool-tab" type="button" role="tab" id="tab-resize" aria-selected="false" aria-controls="tool-panel" data-operation="resize">
+            <span class="tool-icon">⤢</span><span><strong>Resize image</strong><small>Fit to new dimensions</small></span><span class="tab-arrow">→</span>
+          </button>
+          <button class="tool-tab" type="button" role="tab" id="tab-svg" aria-selected="false" aria-controls="tool-panel" data-operation="svg">
+            <span class="tool-icon">⌘</span><span><strong>PNG to SVG</strong><small>Trace transparent artwork</small></span><span class="tab-arrow">→</span>
+          </button>
+          <button class="tool-tab" type="button" role="tab" id="tab-outline" aria-selected="false" aria-controls="tool-panel" data-operation="outline">
+            <span class="tool-icon">┄</span><span><strong>Dashed outline</strong><small>PNG or SVG to dashed SVG</small></span><span class="tab-arrow">→</span>
+          </button>
+          <div class="tool-footnote"><span aria-hidden="true">✦</span> Processing happens locally on this server.</div>
+        </div>
+
+        <section class="tool-panel" id="tool-panel" role="tabpanel" aria-labelledby="tab-format">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow" id="tool-kicker">IMAGE CONVERTER</p>
+              <h2 id="tool-title">Convert format</h2>
+            </div>
+            <span class="step-badge">01 <span>/ 02</span></span>
+          </div>
+          <p class="panel-copy" id="tool-description">Change your image into a format that fits your workflow.</p>
+
+          <label class="upload-box" id="upload-box" for="image-file">
+            <input id="image-file" type="file" accept="image/*,.png">
+            <span class="upload-symbol" aria-hidden="true">↑</span>
+            <span class="upload-main" id="upload-main">Drop an image here or <u>browse files</u></span>
+            <span class="upload-hint" id="upload-hint">PNG, JPEG, WebP, GIF, or TIFF · up to 20 MB</span>
+          </label>
+
+          <div class="preview-row" id="preview-row" hidden>
+            <img id="preview-image" alt="Selected image preview">
+            <span class="file-details"><strong id="file-name"></strong><small id="file-size"></small></span>
+            <button type="button" class="remove-file" id="remove-file" aria-label="Remove selected file">×</button>
+          </div>
+
+          <div class="options" id="format-options">
+            <label for="format-select">Output format</label>
+            <div class="select-wrap">
+              <select id="format-select" name="format">
+                <option value="png">PNG <span>· lossless</span></option>
+                <option value="jpeg">JPEG <span>· smaller files</span></option>
+                <option value="webp">WebP <span>· modern web</span></option>
+              </select>
+              <span aria-hidden="true">⌄</span>
+            </div>
+          </div>
+          <div class="options dimensions" id="resize-options" hidden>
+            <div><label for="width-input">Max width <span>px</span></label><input id="width-input" type="number" min="1" max="10000" value="1200"></div>
+            <div><label for="height-input">Max height <span>px</span></label><input id="height-input" type="number" min="1" max="10000" value="1200"></div>
+            <p class="dimension-hint">Keeps the original proportions and fits within these dimensions.</p>
+          </div>
+          <div class="options dimensions outline-options" id="outline-options" hidden>
+            <div><label for="dash-length">Dash length <span>px</span></label><input id="dash-length" type="number" min="1" max="500" value="12"></div>
+            <div><label for="dash-gap">Dash gap <span>px</span></label><input id="dash-gap" type="number" min="1" max="500" value="8"></div>
+            <div><label for="stroke-width">Stroke width <span>px</span></label><input id="stroke-width" type="number" min="0.5" max="100" step="0.5" value="6"></div>
+            <div class="color-option"><label for="stroke-color">Stroke color</label><input id="stroke-color" type="color" value="#000000"></div>
+          </div>
+          <div class="format-note" id="format-note">Transparent pixels are preserved when exporting to PNG or WebP.</div>
+
+          <div class="action-row">
+            <span class="secure-note"><span aria-hidden="true">◈</span> Private by design</span>
+            <button type="button" class="convert-button" id="convert-button" disabled>
+              <span id="button-label">Convert image</span><span aria-hidden="true">→</span>
+            </button>
+          </div>
+          <p class="status-message" id="status-message" role="status" aria-live="polite"></p>
+        </section>
+      </section>
+
+      <footer>
+        <span>PIXELWORK <span class="footer-divider">/</span> IMAGE TOOLS</span>
+        <span>Simple tools. Processed on this server.</span>
+      </footer>
+    </main>
+  </body>
+</html>
