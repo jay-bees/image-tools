@@ -7,9 +7,9 @@ A Docker-ready web app for image conversion and vectorization. Uploaded images a
 - **Convert format:** PNG, JPEG, and WebP output.
 - **Resize image:** Fit an image within a maximum width and height while preserving its aspect ratio.
 - **Transparent PNG to SVG:** Vectorize transparent PNG artwork with VTracer. This creates vector paths; it does not embed the original PNG in an SVG wrapper.
-- **Dashed outline:** Extract the silhouette from a transparent PNG or vector SVG and export an editable, dashed SVG stroke. Dash length, gap, color, and width can be adjusted.
+- **Dashed outline:** Extract the silhouette from a transparent PNG or vector SVG and export a dashed SVG or transparent PNG. Dash length, gap, color, and width can be adjusted.
 
-Uploads are limited to 20 MB and images to 40 million pixels. Outline extraction rasterizes artwork at up to 2,048 pixels per side. SVG outline inputs with external references, embedded images, or active content are rejected.
+All tools support multiple files and folder uploads. Batch results are delivered as one ZIP, with folder paths retained. Uploads are limited to 100 files, 20 MB per file, and 200 MB per batch; generated batch output is capped at 500 MB. Images are limited to 40 million pixels. Outline extraction rasterizes artwork at up to 2,048 pixels per side; PNG outline exports are capped at 4,096 pixels on the longest side and 16 million pixels total. SVG outline inputs with external references, embedded images, or active content are rejected.
 
 JPEG output flattens transparent areas onto white.
 

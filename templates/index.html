@@ -51,17 +51,22 @@
           </div>
           <p class="panel-copy" id="tool-description">Change your image into a format that fits your workflow.</p>
 
-          <label class="upload-box" id="upload-box" for="image-file">
-            <input id="image-file" type="file" accept="image/*,.png">
+          <div class="upload-box" id="upload-box" role="group" aria-label="Select or drop multiple images and folders" tabindex="0">
+            <input id="image-file" type="file" accept="image/*,.png" multiple hidden>
+            <input id="folder-input" type="file" accept="image/*,.png,.svg" webkitdirectory directory multiple hidden>
             <span class="upload-symbol" aria-hidden="true">↑</span>
-            <span class="upload-main" id="upload-main">Drop an image here or <u>browse files</u></span>
-            <span class="upload-hint" id="upload-hint">PNG, JPEG, WebP, GIF, or TIFF · up to 20 MB</span>
-          </label>
+            <span class="upload-main" id="upload-main">Drop multiple images or folders here</span>
+            <span class="upload-hint" id="upload-hint">Up to 100 files · 20 MB each · 200 MB per batch</span>
+            <span class="upload-actions">
+              <button type="button" class="browse-button" id="browse-files">Browse files</button>
+              <button type="button" class="browse-button secondary" id="browse-folder">Choose folder</button>
+            </span>
+          </div>
 
           <div class="preview-row" id="preview-row" hidden>
-            <img id="preview-image" alt="Selected image preview">
             <span class="file-details"><strong id="file-name"></strong><small id="file-size"></small></span>
-            <button type="button" class="remove-file" id="remove-file" aria-label="Remove selected file">×</button>
+            <ul class="file-list" id="file-list" aria-label="Selected files"></ul>
+            <button type="button" class="remove-file" id="remove-file" aria-label="Remove all selected files">×</button>
           </div>
 
           <div class="options" id="format-options">
@@ -81,6 +86,16 @@
             <p class="dimension-hint">Keeps the original proportions and fits within these dimensions.</p>
           </div>
           <div class="options dimensions outline-options" id="outline-options" hidden>
+            <div class="outline-format-option">
+              <label for="outline-format">Output format</label>
+              <div class="select-wrap">
+                <select id="outline-format">
+                  <option value="svg" selected>SVG · vector</option>
+                  <option value="png">PNG · transparent raster</option>
+                </select>
+                <span aria-hidden="true">⌄</span>
+              </div>
+            </div>
             <div><label for="dash-length">Dash length <span>px</span></label><input id="dash-length" type="number" min="1" max="500" value="12"></div>
             <div><label for="dash-gap">Dash gap <span>px</span></label><input id="dash-gap" type="number" min="1" max="500" value="8"></div>
             <div><label for="stroke-width">Stroke width <span>px</span></label><input id="stroke-width" type="number" min="0.5" max="100" step="0.5" value="6"></div>
