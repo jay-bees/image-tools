@@ -8,6 +8,10 @@ const convertButton = document.querySelector("#convert-button");
 const formatOptions = document.querySelector("#format-options");
 const resizeOptions = document.querySelector("#resize-options");
 const outlineOptions = document.querySelector("#outline-options");
+const outlinePreview = document.querySelector("#outline-preview");
+const outlinePreviewImage = document.querySelector("#outline-preview-image");
+const outlinePreviewFileLabel = document.querySelector("#outline-preview-file");
+const outlinePreviewStatus = document.querySelector("#outline-preview-status");
 const formatNote = document.querySelector("#format-note");
 const statusMessage = document.querySelector("#status-message");
 const artBrowser = document.querySelector("#art-browser");
@@ -65,10 +69,10 @@ const toolContent = {
   outline: {
     kicker: "DASHED OUTLINE",
     title: "Create dashed outline",
-    description: "Follow your artwork's outer and inner edges with a rounded dashed stroke.",
+    description: "Adjust the dashed stroke and preview it before exporting.",
     accept: ".png,.svg,image/png,image/svg+xml",
     hint: "Transparent PNG or vector SVG · up to 100 files · 20 MB each · 200 MB per batch",
-    note: "PNG exports have a transparent background. Batch results download as one ZIP.",
+    note: "PNG exports have a transparent background. Preview the first file; batch exports use the same settings for every file.",
     button: "Create outlines",
   },
   background: {
@@ -95,6 +99,11 @@ let artSearchPage = 1;
 let artSearchKey = "";
 let artHasMore = false;
 let isArtSearching = false;
+let outlinePreviewSvg = "";
+let outlinePreviewSource = null;
+let outlinePreviewController = null;
+let outlinePreviewRequestId = 0;
+let outlinePreviewObjectUrl = null;
 
 function resetBackgroundEditor() {
   backgroundReady = false;
@@ -107,6 +116,142 @@ function resetBackgroundEditor() {
   context.clearRect(0, 0, backgroundCanvas.width, backgroundCanvas.height);
   backgroundCanvas.width = 0;
   backgroundCanvas.height = 0;
+}
+
+function clearOutlinePreview() {
+  outlinePreviewRequestId += 1;
+  outlinePreviewController?.abort();
+  outlinePreviewController = null;
+  outlinePreviewSource = null;
+  outlinePreviewSvg = "";
+  outlinePreview.hidden = true;
+  outlinePreviewFileLabel.textContent = "";
+  outlinePreviewStatus.textContent = "";
+  outlinePreviewImage.removeAttribute("src");
+  if (outlinePreviewObjectUrl) {
+    URL.revokeObjectURL(outlinePreviewObjectUrl);
+    outlinePreviewObjectUrl = null;
+  }
+}
+
+function renderOutlinePreview() {
+  const parsed = new DOMParser().parseFromString(outlinePreviewSvg, "image/svg+xml");
+  const svg = parsed.documentElement;
+  const group = svg.querySelector("g");
+  if (parsed.querySelector("parsererror") || !group) {
+    throw new Error("The server returned an invalid outline preview.");
+  }
+
+  const originalStrokeWidth = Number(group.getAttribute("stroke-width"));
+  const originalPadding = originalStrokeWidth / 2 + 1;
+  const canvasWidth = Number(svg.getAttribute("width")) - originalPadding * 2;
+  const canvasHeight = Number(svg.getAttribute("height")) - originalPadding * 2;
+  const strokeWidth = Number(document.querySelector("#stroke-width").value);
+  const padding = strokeWidth / 2 + 1;
+  const offset = padding - originalPadding;
+  const width = canvasWidth + padding * 2;
+  const height = canvasHeight + padding * 2;
+  if (![canvasWidth, canvasHeight, width, height].every(Number.isFinite) || canvasWidth <= 0 || canvasHeight <= 0) {
+    throw new Error("The server returned invalid preview dimensions.");
+  }
+
+  group.setAttribute("stroke", document.querySelector("#stroke-color").value);
+  group.setAttribute("stroke-width", String(strokeWidth));
+  group.setAttribute(
+    "stroke-dasharray",
+    `${document.querySelector("#dash-length").value} ${document.querySelector("#dash-gap").value}`,
+  );
+  group.setAttribute("transform", offset ? `translate(${offset} ${offset})` : "");
+  svg.setAttribute("width", String(width));
+  svg.setAttribute("height", String(height));
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+
+  if (outlinePreviewObjectUrl) URL.revokeObjectURL(outlinePreviewObjectUrl);
+  outlinePreviewObjectUrl = URL.createObjectURL(
+    new Blob([new XMLSerializer().serializeToString(svg)], { type: "image/svg+xml" }),
+  );
+  outlinePreviewImage.src = outlinePreviewObjectUrl;
+}
+
+function updateOutlinePreviewStyle() {
+  document.querySelector("#dash-length-value").textContent = `${document.querySelector("#dash-length").value} px`;
+  document.querySelector("#dash-gap-value").textContent = `${document.querySelector("#dash-gap").value} px`;
+  document.querySelector("#stroke-width-value").textContent = `${document.querySelector("#stroke-width").value} px`;
+  if (!outlinePreviewSvg) return;
+  try {
+    renderOutlinePreview();
+    outlinePreviewStatus.textContent = "";
+  } catch (error) {
+    outlinePreviewStatus.textContent = error.message || "Could not update the outline preview.";
+  }
+}
+
+async function updateOutlinePreview() {
+  if (operation !== "outline" || !selectedFiles.length) {
+    clearOutlinePreview();
+    return;
+  }
+
+  const file = selectedFiles[0].file;
+  outlinePreview.hidden = false;
+  outlinePreviewFileLabel.textContent = selectedFiles.length > 1
+    ? `${file.name} · first of ${selectedFiles.length}`
+    : file.name;
+  if (file === outlinePreviewSource && outlinePreviewSvg) {
+    updateOutlinePreviewStyle();
+    return;
+  }
+  if (file === outlinePreviewSource && outlinePreviewController) return;
+
+  outlinePreviewController?.abort();
+  if (outlinePreviewObjectUrl) {
+    URL.revokeObjectURL(outlinePreviewObjectUrl);
+    outlinePreviewObjectUrl = null;
+  }
+  outlinePreviewImage.removeAttribute("src");
+  outlinePreviewSvg = "";
+  outlinePreviewSource = file;
+  outlinePreviewStatus.textContent = "Generating an accurate preview…";
+
+  const requestId = ++outlinePreviewRequestId;
+  const controller = new AbortController();
+  outlinePreviewController = controller;
+  const formData = new FormData();
+  formData.append("operation", "dashed_outline");
+  formData.append("outline_format", "svg");
+  formData.append("dash_length", document.querySelector("#dash-length").value);
+  formData.append("dash_gap", document.querySelector("#dash-gap").value);
+  formData.append("stroke_width", document.querySelector("#stroke-width").value);
+  formData.append("color", document.querySelector("#stroke-color").value);
+  formData.append("images", file, file.name);
+
+  try {
+    const response = await fetch("/api/convert", {
+      method: "POST",
+      body: formData,
+      signal: controller.signal,
+    });
+    const responseText = await response.text();
+    if (!response.ok) {
+      let message = "Could not generate the outline preview.";
+      try {
+        message = JSON.parse(responseText).error || message;
+      } catch {
+        message = response.statusText || message;
+      }
+      throw new Error(message);
+    }
+    if (requestId !== outlinePreviewRequestId) return;
+    outlinePreviewSvg = responseText;
+    updateOutlinePreviewStyle();
+  } catch (error) {
+    if (error.name !== "AbortError" && requestId === outlinePreviewRequestId) {
+      outlinePreviewSvg = "";
+      outlinePreviewStatus.textContent = error.message || "Could not generate the outline preview.";
+    }
+  } finally {
+    if (requestId === outlinePreviewRequestId) outlinePreviewController = null;
+  }
 }
 
 function loadImage(blob) {
@@ -367,6 +512,7 @@ function setOperation(nextOperation) {
   }
   if (compatibleFiles.length !== selectedFiles.length) selectedFiles = compatibleFiles;
   updateSelection();
+  updateOutlinePreview();
 }
 
 function addFiles(items) {
@@ -406,6 +552,7 @@ function addFiles(items) {
   statusMessage.textContent = skipped
     ? `${skipped} file${skipped === 1 ? "" : "s"} skipped (unsupported, over the size limit, or batch is full).`
     : "";
+  updateOutlinePreview();
   return added;
 }
 
@@ -415,6 +562,7 @@ function clearFiles() {
   fileInput.value = "";
   folderInput.value = "";
   updateSelection();
+  updateOutlinePreview();
   statusMessage.textContent = "";
 }
 
@@ -554,6 +702,14 @@ async function collectEntry(entry, parentPath = "") {
 }
 
 tabs.forEach((tab) => tab.addEventListener("click", () => setOperation(tab.dataset.operation)));
+for (const input of [
+  document.querySelector("#dash-length"),
+  document.querySelector("#dash-gap"),
+  document.querySelector("#stroke-width"),
+  document.querySelector("#stroke-color"),
+]) {
+  input.addEventListener("input", updateOutlinePreviewStyle);
+}
 artSearchForm.addEventListener("submit", (event) => {
   event.preventDefault();
   searchArtworks();
@@ -621,6 +777,7 @@ convertButton.addEventListener("click", async () => {
   if (operationForExport === "background" && backgroundReady) {
     isProcessing = true;
     updateSelection();
+    updateOutlinePreviewStyle();
     try {
       await downloadBackgroundPng();
       statusMessage.textContent = "Your transparent PNG download is ready.";

@@ -136,11 +136,31 @@
                 <span aria-hidden="true">⌄</span>
               </div>
             </div>
-            <div><label for="dash-length">Dash length <span>px</span></label><input id="dash-length" type="number" min="1" max="500" value="12"></div>
-            <div><label for="dash-gap">Dash gap <span>px</span></label><input id="dash-gap" type="number" min="1" max="500" value="8"></div>
-            <div><label for="stroke-width">Stroke width <span>px</span></label><input id="stroke-width" type="number" min="0.5" max="100" step="0.5" value="6"></div>
+            <div class="outline-slider">
+              <label for="dash-length">Dash length <output id="dash-length-value" for="dash-length">12 px</output></label>
+              <input id="dash-length" type="range" min="1" max="500" value="12">
+            </div>
+            <div class="outline-slider">
+              <label for="dash-gap">Dash gap <output id="dash-gap-value" for="dash-gap">8 px</output></label>
+              <input id="dash-gap" type="range" min="1" max="500" value="8">
+            </div>
+            <div class="outline-slider">
+              <label for="stroke-width">Stroke width <output id="stroke-width-value" for="stroke-width">6 px</output></label>
+              <input id="stroke-width" type="range" min="0.5" max="100" step="0.5" value="6">
+            </div>
             <div class="color-option"><label for="stroke-color">Stroke color</label><input id="stroke-color" type="color" value="#000000"></div>
           </div>
+          <section class="outline-preview" id="outline-preview" aria-label="Dashed outline preview" hidden>
+            <div class="outline-preview-heading">
+              <h3>Live preview</h3>
+              <span id="outline-preview-file"></span>
+            </div>
+            <div class="outline-preview-canvas">
+              <img id="outline-preview-image" alt="Preview of the dashed outline">
+            </div>
+            <p class="outline-preview-status" id="outline-preview-status" role="status" aria-live="polite"></p>
+            <p class="outline-preview-hint">Previewing the first selected file. These settings apply to all selected files.</p>
+          </section>
           <div class="format-note" id="format-note">Transparent pixels are preserved when exporting to PNG or WebP.</div>
 
           <div class="background-editor" id="background-editor" hidden>
