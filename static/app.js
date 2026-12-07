@@ -218,22 +218,20 @@ function renderArtResults(results, append = false) {
     source.href = artwork.detail_url;
     source.target = "_blank";
     source.rel = "noopener noreferrer";
-    source.textContent = artwork.provider === "met" ? "The Met · Public domain" : "AIC · Public domain";
-    const action = document.createElement(artwork.provider === "met" ? "button" : "a");
+    const sourceLabels = {
+      met: "The Met · Public domain",
+      cma: "Cleveland Museum of Art · CC0",
+      commons: `Wikimedia Commons · ${artwork.license}`,
+    };
+    source.textContent = sourceLabels[artwork.provider] || "Public-domain artwork";
+    const action = document.createElement("button");
     action.className = "browse-button secondary";
-    if (artwork.provider === "met") {
-      action.type = "button";
-      action.dataset.artId = String(artwork.id);
-      action.dataset.artTitle = artwork.title;
-      action.textContent = "Add to Frame TV";
-      action.disabled = isProcessing;
-    } else {
-      action.href = artwork.detail_url;
-      action.target = "_blank";
-      action.rel = "noopener noreferrer";
-      action.textContent = "Open AIC to download";
-      action.setAttribute("aria-label", `Open ${artwork.title} at the Art Institute of Chicago`);
-    }
+    action.type = "button";
+    action.dataset.artProvider = artwork.provider;
+    action.dataset.artId = String(artwork.id);
+    action.dataset.artTitle = artwork.title;
+    action.textContent = "Add to Frame TV";
+    action.disabled = isProcessing;
     body.append(title, metadata, source, action);
     card.append(imageBox, body);
     artResults.append(card);
@@ -261,7 +259,7 @@ async function searchArtworks(append = false) {
   isArtSearching = true;
   artSearchButton.disabled = true;
   artLoadMore.disabled = true;
-  artStatus.textContent = "Searching The Met and the Art Institute…";
+  artStatus.textContent = "Searching The Met, Cleveland Museum of Art, and Wikimedia Commons…";
   try {
     const params = new URLSearchParams({ q: query, category, page: String(page) });
     const response = await fetch(`/api/art/search?${params}`);
@@ -289,38 +287,44 @@ async function searchArtworks(append = false) {
   }
 }
 
-async function addMetArtwork(objectId, title) {
+async function addPublicArtwork(provider, objectId, title) {
   if (isProcessing || operation !== "frame") return;
+  const providerNames = {
+    met: "The Met",
+    cma: "the Cleveland Museum of Art",
+    commons: "Wikimedia Commons",
+  };
+  const providerName = providerNames[provider];
+  if (!providerName) return;
+  const artworkKey = `${provider}:${objectId}`;
+  if (selectedFiles.some((selection) => selection.artworkKey === artworkKey)) {
+    artStatus.textContent = `“${title}” is already in your selection.`;
+    return;
+  }
   isProcessing = true;
   updateSelection();
-  artStatus.textContent = `Downloading “${title}” from The Met…`;
+  artStatus.textContent = `Downloading “${title}” from ${providerName}…`;
   try {
-    const response = await fetch(`/api/artworks/met/${encodeURIComponent(objectId)}`);
+    const response = await fetch(`/api/artworks/${provider}/${encodeURIComponent(objectId)}`);
     if (!response.ok) {
       const result = await response.json();
-      throw new Error(result.error || "The Met artwork could not be added.");
+      throw new Error(result.error || "The artwork could not be added.");
     }
     const blob = await response.blob();
     if (blob.size > MAX_FILE_SIZE) throw new Error("The selected artwork exceeds the 20 MB image limit.");
     if (operation !== "frame") return;
     const extension = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" }[blob.type];
-    if (!extension) throw new Error("The Met returned an unsupported image format.");
-    const safeTitle = title.replace(/[\\/:*?"<>|]+/g, "-").trim().slice(0, 100) || "met-artwork";
+    if (!extension) throw new Error("The source returned an unsupported image format.");
+    const safeTitle = title.replace(/[\\/:*?"<>|]+/g, "-").trim().slice(0, 100) || `${provider}-artwork`;
     const filename = `${safeTitle}.${extension}`;
-    if (selectedFiles.some(({ file: selected }) => (
-      selected.name === filename && selected.lastModified === Number(objectId)
-    ))) {
-      artStatus.textContent = `“${title}” is already in your selection.`;
-      return;
-    }
-    const file = new File([blob], filename, { type: blob.type, lastModified: Number(objectId) });
-    if (!addFiles([{ file, relativePath: file.name }])) {
+    const file = new File([blob], filename, { type: blob.type });
+    if (!addFiles([{ file, relativePath: file.name, artworkKey }])) {
       artStatus.textContent = statusMessage.textContent || "The artwork could not be added. Remove files and try again.";
       return;
     }
-    artStatus.textContent = `“${title}” added. Select more art or export your Frame TV image.`;
+    artStatus.textContent = `“${title}” added from ${providerName}. Select more art or export your Frame TV image.`;
   } catch (error) {
-    artStatus.textContent = error.message || "The Met artwork could not be added.";
+    artStatus.textContent = error.message || "The artwork could not be added.";
   } finally {
     isProcessing = false;
     updateSelection();
@@ -367,13 +371,17 @@ function setOperation(nextOperation) {
 
 function addFiles(items) {
   const knownFiles = new Set(
-    selectedFiles.map(({ file, relativePath }) => `${relativePath}:${file.size}:${file.lastModified}`),
+    selectedFiles.map(({ file, relativePath, artworkKey }) => (
+      artworkKey ? `artwork:${artworkKey}` : `${relativePath}:${file.size}:${file.lastModified}`
+    )),
   );
   let skipped = 0;
   let added = 0;
   for (const item of items) {
-    const { file, relativePath = file.name } = item;
-    const key = `${relativePath}:${file.size}:${file.lastModified}`;
+    const { file, relativePath = file.name, artworkKey } = item;
+    const key = artworkKey
+      ? `artwork:${artworkKey}`
+      : `${relativePath}:${file.size}:${file.lastModified}`;
     if (knownFiles.has(key)) continue;
     if (!isSupportedFile(file, operation) || file.size > MAX_FILE_SIZE) {
       skipped += 1;
@@ -388,7 +396,7 @@ function addFiles(items) {
       skipped += 1;
       continue;
     }
-    selectedFiles.push({ file, relativePath });
+    selectedFiles.push({ file, relativePath, artworkKey });
     knownFiles.add(key);
     added += 1;
     resetBackgroundEditor();
@@ -554,7 +562,7 @@ artLoadMore.addEventListener("click", () => searchArtworks(true));
 artResults.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-art-id]");
   if (!button || button.disabled) return;
-  addMetArtwork(button.dataset.artId, button.dataset.artTitle);
+  addPublicArtwork(button.dataset.artProvider, button.dataset.artId, button.dataset.artTitle);
 });
 fileInput.addEventListener("change", () => {
   addFiles([...fileInput.files].map((file) => ({ file, relativePath: file.name })));

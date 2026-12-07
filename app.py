@@ -3,13 +3,14 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 from io import BytesIO
+from html import unescape
 import math
 from pathlib import Path
 from pathlib import PurePosixPath
 import re
 from tempfile import SpooledTemporaryFile
 from threading import Lock
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 import zipfile
 
 import cairosvg
@@ -58,7 +59,8 @@ ART_CATEGORIES = {
     "portraits": "portrait",
 }
 MET_SEARCH_URL = "https://collectionapi.metmuseum.org/public/collection/v1.1/search"
-AIC_SEARCH_URL = "https://api.artic.edu/api/v1/artworks/search"
+CMA_SEARCH_URL = "https://openaccess-api.clevelandart.org/api/artworks/"
+COMMONS_API_URL = "https://commons.wikimedia.org/w/api.php"
 MUSEUM_HEADERS = {
     "User-Agent": "Pixelwork/1.0 (+https://github.com/jay-bees/image-tools)",
     "Accept": "application/json",
@@ -113,55 +115,71 @@ def search_public_art():
     if not 1 <= page <= MAX_ART_SEARCH_PAGE:
         return jsonify(error=f"Art search pages must be between 1 and {MAX_ART_SEARCH_PAGE}."), 400
 
+    sources = (
+        ("The Met", _search_met),
+        ("Cleveland Museum of Art", _search_cma),
+        ("Wikimedia Commons", _search_commons),
+    )
     results = []
     errors = []
     has_more = False
     catalog_failures = 0
-    try:
-        met_results, met_has_more, met_warning = _search_met(query, category, page)
-        results.extend(met_results)
-        has_more = has_more or met_has_more
-        if met_warning:
-            errors.append({"source": "The Met", "message": met_warning})
-    except MuseumAPIError:
-        app.logger.warning("The Met public-art search failed.")
-        catalog_failures += 1
-        errors.append({"source": "The Met", "message": "The Met search is temporarily unavailable."})
+    for source, search in sources:
+        try:
+            source_results, source_has_more, source_warning = search(query, category, page)
+            results.extend(source_results)
+            has_more = has_more or source_has_more
+            if source_warning:
+                errors.append({"source": source, "message": source_warning})
+        except MuseumAPIError:
+            app.logger.warning("%s public-art search failed.", source)
+            catalog_failures += 1
+            errors.append({"source": source, "message": f"{source} search is temporarily unavailable."})
 
-    try:
-        aic_results, aic_has_more = _search_aic(query, category, page)
-        results.extend(aic_results)
-        has_more = has_more or aic_has_more
-    except MuseumAPIError:
-        app.logger.warning("The Art Institute of Chicago public-art search failed.")
-        catalog_failures += 1
-        errors.append({
-            "source": "Art Institute of Chicago",
-            "message": "Art Institute search is temporarily unavailable.",
-        })
-
-    if catalog_failures == 2:
-        return jsonify(error="Both art catalogs are unavailable.", errors=errors), 502
+    if catalog_failures == len(sources):
+        return jsonify(error="All art sources are unavailable.", errors=errors), 502
     return jsonify(results=results, errors=errors, has_more=has_more)
 
 
-@app.get("/api/artworks/met/<int:object_id>")
-def get_met_artwork(object_id: int):
+@app.get("/api/artworks/<provider>/<int:artwork_id>")
+def get_public_artwork(provider: str, artwork_id: int):
+    source_names = {
+        "met": "The Met",
+        "cma": "Cleveland Museum of Art",
+        "commons": "Wikimedia Commons",
+    }
+    if provider not in source_names or artwork_id <= 0:
+        return jsonify(error="Choose a supported public-art source."), 404
+    source = source_names[provider]
     try:
-        details = _request_met_object(object_id)
+        if provider == "met":
+            details = _request_met_object(artwork_id)
+            if details.get("isPublicDomain") is not True:
+                return jsonify(error="This artwork is not marked public domain by The Met."), 404
+            image_url = _met_image_url(details.get("primaryImage"))
+            title = str(details.get("title") or "met-artwork")
+        elif provider == "cma":
+            details = _request_cma_artwork(artwork_id)
+            if details.get("share_license_status") != "CC0":
+                return jsonify(error="This artwork is not marked CC0 by the Cleveland Museum of Art."), 404
+            image_url = _cma_art_image_url(details)
+            title = str(details.get("title") or "cleveland-artwork")
+        else:
+            details = _request_commons_artwork(artwork_id)
+            if not details.get("license"):
+                return jsonify(error="This file is not marked public domain or CC0."), 404
+            image_url = details.get("image_url")
+            title = str(details.get("title") or "commons-artwork")
     except MuseumAPIError:
-        app.logger.warning("The Met could not verify artwork %s.", object_id)
-        return jsonify(error="The Met could not verify this artwork. Try again later."), 503
-    if details.get("isPublicDomain") is not True:
-        return jsonify(error="This artwork is not marked public domain by The Met."), 404
-    image_url = _met_image_url(details.get("primaryImage"))
+        app.logger.warning("%s could not verify artwork %s.", source, artwork_id)
+        return jsonify(error=f"{source} could not verify this work. Try again later."), 503
     if not image_url:
-        return jsonify(error="This artwork does not have a supported public image."), 404
+        return jsonify(error=f"This {source} work does not have a supported public image."), 404
     try:
-        image_data, extension, mimetype = _download_met_image(image_url)
+        image_data, extension, mimetype = _download_artwork_image(image_url, source)
     except MuseumAPIError as error:
         return jsonify(error=str(error)), 502
-    safe_title = secure_filename(str(details.get("title") or "")) or "met-artwork"
+    safe_title = secure_filename(title.removeprefix("File:")) or "public-artwork"
     return send_file(
         BytesIO(image_data),
         mimetype=mimetype,
@@ -189,6 +207,8 @@ def _museum_json(url: str, params: dict | None = None) -> dict:
         raise MuseumAPIError("The museum service could not be reached.") from error
     if not isinstance(payload, dict):
         raise MuseumAPIError("The museum service returned invalid data.")
+    if payload.get("error"):
+        raise MuseumAPIError("The museum service returned an API error.")
     return payload
 
 
@@ -210,6 +230,141 @@ def _met_image_url(value: object) -> str | None:
     if parsed.scheme != "https" or parsed.hostname != "images.metmuseum.org":
         return None
     return value
+
+
+def _request_cma_artwork(artwork_id: int) -> dict:
+    payload = _museum_json(f"{CMA_SEARCH_URL}{artwork_id}")
+    details = payload.get("data")
+    if not isinstance(details, dict):
+        raise MuseumAPIError("The Cleveland Museum of Art returned invalid artwork data.")
+    return details
+
+
+def _cma_image_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    parsed = urlparse(value)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "openaccess-cdn.clevelandart.org"
+        or Path(parsed.path).suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp"}
+    ):
+        return None
+    return value
+
+
+def _cma_art_image_url(details: dict) -> str | None:
+    images = details.get("images")
+    if not isinstance(images, dict):
+        return None
+    for size in ("print", "web"):
+        asset = images.get(size)
+        if isinstance(asset, dict):
+            image_url = _cma_image_url(asset.get("url"))
+            if image_url:
+                return image_url
+    return None
+
+
+def _cma_thumbnail_url(details: dict) -> str | None:
+    images = details.get("images")
+    web_image = images.get("web") if isinstance(images, dict) else None
+    return _cma_image_url(web_image.get("url")) if isinstance(web_image, dict) else None
+
+
+def _cma_detail_url(details: dict, artwork_id: int) -> str:
+    value = details.get("url")
+    if isinstance(value, str):
+        parsed = urlparse(value)
+        if parsed.scheme == "https" and parsed.hostname in {"clevelandart.org", "www.clevelandart.org"}:
+            return value
+    accession = details.get("accession_number")
+    suffix = quote(accession, safe=".-") if isinstance(accession, str) and accession else str(artwork_id)
+    return f"https://www.clevelandart.org/art/{suffix}"
+
+
+def _commons_image_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    parsed = urlparse(value)
+    if parsed.scheme != "https" or parsed.hostname not in {"thumb.wikimedia.org", "upload.wikimedia.org"}:
+        return None
+    return value
+
+
+def _commons_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(unescape(re.sub(r"<[^>]*>", " ", value)).split())
+
+
+def _commons_license(metadata: dict) -> str | None:
+    license_data = metadata.get("LicenseShortName")
+    license_name = _commons_text(license_data.get("value")) if isinstance(license_data, dict) else ""
+    if license_name not in {"Public domain", "CC0", "CC0 1.0", "CC0 1.0 Universal"}:
+        return None
+    restrictions_data = metadata.get("Restrictions")
+    restrictions = _commons_text(restrictions_data.get("value")) if isinstance(restrictions_data, dict) else ""
+    return None if restrictions else license_name
+
+
+def _commons_artwork_data(page: dict) -> dict:
+    page_id = page.get("pageid")
+    page_title = page.get("title")
+    image_info_list = page.get("imageinfo")
+    image_info = (
+        image_info_list[0]
+        if isinstance(image_info_list, list) and image_info_list and isinstance(image_info_list[0], dict)
+        else {}
+    )
+    metadata = image_info.get("extmetadata") or {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    license_name = _commons_license(metadata)
+    image_url = _commons_image_url(image_info.get("thumburl") or image_info.get("url"))
+    thumbnail = _commons_image_url(image_info.get("thumburl"))
+    detail_url = (
+        f"https://commons.wikimedia.org/wiki/{quote(page_title.replace(' ', '_'), safe='/:')}"
+        if isinstance(page_title, str)
+        else ""
+    )
+    filename = page_title.removeprefix("File:") if isinstance(page_title, str) else "Commons artwork"
+    artist_data = metadata.get("Artist")
+    artist = _commons_text(artist_data.get("value")) if isinstance(artist_data, dict) else ""
+    mime = image_info.get("mime")
+    return {
+        "id": page_id,
+        "title": Path(filename).stem.replace("_", " ") or "Untitled",
+        "artist": artist or "Unknown artist",
+        "license": license_name,
+        "mime": mime,
+        "image_url": image_url,
+        "thumbnail": thumbnail,
+        "detail_url": detail_url,
+    }
+
+
+def _request_commons_artwork(page_id: int) -> dict:
+    payload = _museum_json(
+        COMMONS_API_URL,
+        {
+            "action": "query",
+            "pageids": page_id,
+            "prop": "imageinfo",
+            "iiprop": "url|mime|extmetadata",
+            "iiurlwidth": 4000,
+            "format": "json",
+            "formatversion": 2,
+            "maxlag": 5,
+        },
+    )
+    query = payload.get("query")
+    pages = query.get("pages") if isinstance(query, dict) else None
+    if isinstance(pages, list):
+        for page in pages:
+            if isinstance(page, dict) and page.get("pageid") == page_id:
+                return _commons_artwork_data(page)
+    raise MuseumAPIError("Wikimedia Commons returned no artwork for that file.")
 
 
 def _museum_search_term(query: str, category: str) -> str:
@@ -282,50 +437,95 @@ def _search_met(query: str, category: str, page: int) -> tuple[list[dict], bool,
 
 
 @lru_cache(maxsize=128)
-def _search_aic(query: str, category: str, page: int) -> tuple[list[dict], bool]:
+def _search_cma(query: str, category: str, page: int) -> tuple[list[dict], bool, None]:
     params = {
         "q": _museum_search_term(query, category),
+        "cc0": 1,
+        "has_image": 1,
+        "skip": (page - 1) * ART_SEARCH_LIMIT,
         "limit": ART_SEARCH_LIMIT,
-        "page": page,
-        "fields": "id,title,artist_title,image_id,is_public_domain,date_display,thumbnail",
-        "query[term][is_public_domain]": "true",
+        "fields": "id,title,accession_number,creation_date,creators,share_license_status,images,url",
     }
-    payload = _museum_json(AIC_SEARCH_URL, params)
+    payload = _museum_json(CMA_SEARCH_URL, params)
     data = payload.get("data")
     if data is None:
         data = []
     if not isinstance(data, list):
-        raise MuseumAPIError("The Art Institute returned invalid search results.")
+        raise MuseumAPIError("The Cleveland Museum of Art returned invalid search results.")
     results = []
-    for artwork in data:
-        if not isinstance(artwork, dict) or artwork.get("is_public_domain") is not True:
+    for artwork in data[:ART_SEARCH_LIMIT]:
+        if not isinstance(artwork, dict) or artwork.get("share_license_status") != "CC0":
             continue
         artwork_id = artwork.get("id")
-        image_id = artwork.get("image_id")
-        if not isinstance(artwork_id, int) or artwork_id <= 0 or not isinstance(image_id, str) or not image_id:
+        if type(artwork_id) is not int or artwork_id <= 0:
             continue
-        thumbnail_data = artwork.get("thumbnail")
-        thumbnail = thumbnail_data.get("lqip") if isinstance(thumbnail_data, dict) else None
-        if not isinstance(thumbnail, str) or not thumbnail.startswith(
-            ("data:image/jpeg;base64,", "data:image/png;base64,", "data:image/gif;base64,")
-        ) or len(thumbnail) > 64_000:
-            thumbnail = None
+        image_url = _cma_art_image_url(artwork)
+        if not image_url:
+            continue
+        creators = artwork.get("creators")
+        artists = [
+            creator.get("description")
+            for creator in creators
+            if isinstance(creator, dict) and isinstance(creator.get("description"), str)
+        ] if isinstance(creators, list) else []
         results.append({
-            "provider": "aic",
+            "provider": "cma",
             "id": artwork_id,
             "title": str(artwork.get("title") or "Untitled"),
-            "artist": str(artwork.get("artist_title") or "Unknown artist"),
-            "date": str(artwork.get("date_display") or ""),
-            "detail_url": f"https://www.artic.edu/artworks/{artwork_id}",
-            "thumbnail": thumbnail,
+            "artist": ", ".join(artists) or "Unknown artist",
+            "date": str(artwork.get("creation_date") or ""),
+            "detail_url": _cma_detail_url(artwork, artwork_id),
+            "thumbnail": _cma_thumbnail_url(artwork),
         })
-    pagination = payload.get("pagination") or {}
-    total_pages = pagination.get("total_pages") if isinstance(pagination, dict) else None
-    has_more = type(total_pages) is int and page < total_pages
-    return results, has_more
+    info = payload.get("info")
+    total = info.get("total") if isinstance(info, dict) else None
+    offset = params["skip"]
+    has_more = type(total) is int and offset + len(data) < total
+    return results, has_more, None
 
 
-def _download_met_image(image_url: str) -> tuple[bytes, str, str]:
+@lru_cache(maxsize=128)
+def _search_commons(query: str, category: str, page: int) -> tuple[list[dict], bool, None]:
+    params = {
+        "action": "query",
+        "generator": "search",
+        "gsrsearch": _museum_search_term(query, category),
+        "gsrnamespace": 6,
+        "gsrlimit": ART_SEARCH_LIMIT,
+        "gsroffset": (page - 1) * ART_SEARCH_LIMIT,
+        "prop": "imageinfo",
+        "iiprop": "url|mime|extmetadata",
+        "iiurlwidth": 330,
+        "format": "json",
+        "formatversion": 2,
+        "maxlag": 5,
+    }
+    payload = _museum_json(COMMONS_API_URL, params)
+    query_data = payload.get("query")
+    pages = query_data.get("pages") if isinstance(query_data, dict) else None
+    if pages is None:
+        pages = []
+    if not isinstance(pages, list):
+        raise MuseumAPIError("Wikimedia Commons returned invalid search results.")
+    results = []
+    for page_data in pages[:ART_SEARCH_LIMIT]:
+        if not isinstance(page_data, dict):
+            continue
+        artwork = _commons_artwork_data(page_data)
+        if (
+            type(artwork["id"]) is not int
+            or not artwork["license"]
+            or artwork["mime"] not in {"image/jpeg", "image/png", "image/webp"}
+            or not artwork["image_url"]
+        ):
+            continue
+        artwork["provider"] = "commons"
+        artwork["date"] = ""
+        results.append(artwork)
+    return results, bool(payload.get("continue")), None
+
+
+def _download_artwork_image(image_url: str, source: str) -> tuple[bytes, str, str]:
     try:
         with requests.get(
             image_url,
@@ -337,7 +537,7 @@ def _download_met_image(image_url: str) -> tuple[bytes, str, str]:
             response.raise_for_status()
             content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
             if content_type not in {"image/jpeg", "image/png", "image/webp"}:
-                raise MuseumAPIError("The Met returned an unsupported image format.")
+                raise MuseumAPIError(f"{source} returned an unsupported image format.")
             content_length = response.headers.get("Content-Length")
             if content_length and int(content_length) > MAX_UPLOAD_FILE_SIZE:
                 raise MuseumAPIError("The selected artwork exceeds the 20 MB image limit.")
@@ -351,16 +551,16 @@ def _download_met_image(image_url: str) -> tuple[bytes, str, str]:
     except MuseumAPIError:
         raise
     except (RequestException, ValueError) as error:
-        raise MuseumAPIError("The Met artwork image could not be downloaded.") from error
+        raise MuseumAPIError(f"The {source} artwork image could not be downloaded.") from error
 
     image_data = b"".join(image_chunks)
     try:
         image = _read_image(image_data)
     except ValueError as error:
-        raise MuseumAPIError("The Met returned an invalid image.") from error
+        raise MuseumAPIError(f"{source} returned an invalid image.") from error
     formats = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"), "WEBP": ("webp", "image/webp")}
     if image.format not in formats:
-        raise MuseumAPIError("The Met returned an unsupported image format.")
+        raise MuseumAPIError(f"{source} returned an unsupported image format.")
     extension, mimetype = formats[image.format]
     return image_data, extension, mimetype
 

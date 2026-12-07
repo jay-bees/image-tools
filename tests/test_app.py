@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from app import MuseumAPIError, _background_cutout, _search_aic, _search_met, app
+from app import MuseumAPIError, _background_cutout, _search_cma, _search_commons, _search_met, app
 
 
 def png_bytes(mode="RGBA", color=(40, 120, 80, 255), size=(20, 20)):
@@ -125,6 +125,8 @@ class ImageToolTests(unittest.TestCase):
         self.assertIn(b"Background remover", response.data)
         self.assertIn(b"Frame TV", response.data)
         self.assertIn(b"Browse free public-domain art", response.data)
+        self.assertIn(b"Wikimedia Commons", response.data)
+        self.assertNotIn(b"Art Institute of Chicago", response.data)
 
     def test_art_search_requires_query_or_category(self):
         response = self.client.get("/api/art/search")
@@ -165,53 +167,149 @@ class ImageToolTests(unittest.TestCase):
         self.assertEqual(search.call_args.args[0], "https://collectionapi.metmuseum.org/public/collection/v1.1/search")
         self.assertEqual(search.call_args.args[1]["tags"], "true")
 
-    def test_aic_search_filters_public_domain_and_image_metadata(self):
+    def test_cma_search_filters_cc0_and_supported_images(self):
         payload = {
             "data": [
                 {
                     "id": 201,
-                    "title": "Open work",
-                    "artist_title": "Artist",
-                    "image_id": "abc-123",
-                    "is_public_domain": True,
-                    "thumbnail": {"lqip": "data:image/gif;base64,YQ=="},
+                    "title": "CC0 work",
+                    "share_license_status": "CC0",
+                    "accession_number": "201.4",
+                    "creation_date": "1910",
+                    "creators": [{"description": "Artist"}],
+                    "url": "https://clevelandart.org/art/201.4",
+                    "images": {
+                        "web": {"url": "https://openaccess-cdn.clevelandart.org/201.4/web.jpg"},
+                        "print": {"url": "https://openaccess-cdn.clevelandart.org/201.4/print.jpg"},
+                    },
                 },
                 {
                     "id": 202,
-                    "image_id": "private",
-                    "is_public_domain": False,
+                    "share_license_status": "Copyrighted",
+                    "images": {"web": {"url": "https://openaccess-cdn.clevelandart.org/202/web.jpg"}},
                 },
                 {
                     "id": 203,
-                    "image_id": None,
-                    "is_public_domain": True,
+                    "share_license_status": "CC0",
+                    "images": {"web": {"url": "https://example.com/image.jpg"}},
                 },
             ],
-            "pagination": {"total_pages": 2},
+            "info": {"total": 3},
         }
         with patch("app._museum_json", return_value=payload) as search:
-            results, has_more = _search_aic("winter", "", 1)
+            results, has_more, warning = _search_cma("winter", "", 1)
 
         self.assertEqual([item["id"] for item in results], [201])
-        self.assertEqual(results[0]["thumbnail"], "data:image/gif;base64,YQ==")
+        self.assertEqual(results[0]["thumbnail"], "https://openaccess-cdn.clevelandart.org/201.4/web.jpg")
+        self.assertFalse(has_more)
+        self.assertIsNone(warning)
+        self.assertEqual(search.call_args.args[0], "https://openaccess-api.clevelandart.org/api/artworks/")
+        self.assertEqual(search.call_args.args[1]["cc0"], 1)
+
+    def test_commons_search_filters_license_and_supported_file_types(self):
+        payload = {
+            "query": {
+                "pages": [
+                    {
+                        "pageid": 301,
+                        "title": "File:Open_painting.jpg",
+                        "imageinfo": [{
+                            "mime": "image/jpeg",
+                            "url": "https://upload.wikimedia.org/commons/open.jpg",
+                            "thumburl": "https://thumb.wikimedia.org/commons/open.jpg",
+                            "extmetadata": {
+                                "LicenseShortName": {"value": "Public domain"},
+                                "Artist": {"value": "<b>Artist</b>"},
+                                "Restrictions": {"value": ""},
+                            },
+                        }],
+                    },
+                    {
+                        "pageid": 302,
+                        "title": "File:Restricted.jpg",
+                        "imageinfo": [{
+                            "mime": "image/jpeg",
+                            "url": "https://upload.wikimedia.org/commons/restricted.jpg",
+                            "extmetadata": {
+                                "LicenseShortName": {"value": "CC BY-SA 4.0"},
+                                "Restrictions": {"value": ""},
+                            },
+                        }],
+                    },
+                    {
+                        "pageid": 303,
+                        "title": "File:Vector.svg",
+                        "imageinfo": [{
+                            "mime": "image/svg+xml",
+                            "url": "https://upload.wikimedia.org/commons/vector.svg",
+                            "extmetadata": {
+                                "LicenseShortName": {"value": "CC0"},
+                                "Restrictions": {"value": ""},
+                            },
+                        }],
+                    },
+                    {
+                        "pageid": 304,
+                        "title": "File:CC0_painting.png",
+                        "imageinfo": [{
+                            "mime": "image/png",
+                            "url": "https://upload.wikimedia.org/commons/cc0.png",
+                            "extmetadata": {
+                                "LicenseShortName": {"value": "CC0"},
+                                "Restrictions": {"value": ""},
+                            },
+                        }],
+                    },
+                ]
+            },
+            "continue": {"gsroffset": 20},
+        }
+        with patch("app._museum_json", return_value=payload) as search:
+            results, has_more, warning = _search_commons("winter", "", 1)
+
+        self.assertEqual([item["id"] for item in results], [301, 304])
+        self.assertEqual(results[0]["license"], "Public domain")
+        self.assertEqual(results[0]["artist"], "Artist")
+        self.assertEqual(results[1]["license"], "CC0")
         self.assertTrue(has_more)
-        self.assertEqual(search.call_args.args[0], "https://api.artic.edu/api/v1/artworks/search")
-        self.assertEqual(search.call_args.args[1]["query[term][is_public_domain]"], "true")
+        self.assertIsNone(warning)
+        self.assertEqual(search.call_args.args[0], "https://commons.wikimedia.org/w/api.php")
+        self.assertEqual(search.call_args.args[1]["gsroffset"], 0)
 
     def test_art_search_returns_partial_results_with_source_error(self):
         with patch(
             "app._search_met",
             return_value=([{"provider": "met", "id": 101}], False, None),
-        ), patch("app._search_aic", side_effect=MuseumAPIError):
+        ), patch(
+            "app._search_cma",
+            return_value=([{"provider": "cma", "id": 201}], False, None),
+        ), patch("app._search_commons", side_effect=MuseumAPIError):
             response = self.client.get("/api/art/search?category=christmas")
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual([item["id"] for item in response.get_json()["results"]], [101])
-        self.assertEqual(response.get_json()["errors"][0]["source"], "Art Institute of Chicago")
+        self.assertEqual([item["id"] for item in response.get_json()["results"]], [101, 201])
+        self.assertEqual(response.get_json()["errors"][0]["source"], "Wikimedia Commons")
+
+    def test_art_search_combines_all_supported_sources(self):
+        with patch("app._search_met", return_value=([{"provider": "met", "id": 101}], False, None)), patch(
+            "app._search_cma",
+            return_value=([{"provider": "cma", "id": 201}], False, None),
+        ), patch(
+            "app._search_commons",
+            return_value=([{"provider": "commons", "id": 301}], False, None),
+        ):
+            response = self.client.get("/api/art/search?q=landscape")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [item["provider"] for item in response.get_json()["results"]],
+            ["met", "cma", "commons"],
+        )
+        self.assertEqual(response.get_json()["errors"], [])
 
     def test_met_artwork_route_rejects_non_public_domain_object(self):
         with patch("app._request_met_object", return_value={"isPublicDomain": False}) as lookup, patch(
-            "app.requests.get"
+            "app._download_artwork_image"
         ) as download:
             response = self.client.get("/api/artworks/met/101")
 
@@ -228,13 +326,66 @@ class ImageToolTests(unittest.TestCase):
                 "primaryImage": "https://images.metmuseum.org/public.jpg",
                 "title": "Public Artwork",
             },
-        ), patch("app._download_met_image", return_value=(png_bytes(), "png", "image/png")) as download:
+        ), patch("app._download_artwork_image", return_value=(png_bytes(), "png", "image/png")) as download:
             response = self.client.get("/api/artworks/met/101")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.mimetype, "image/png")
         self.assertTrue(response.headers["Content-Disposition"].endswith("Public_Artwork.png"))
-        download.assert_called_once_with("https://images.metmuseum.org/public.jpg")
+        download.assert_called_once_with("https://images.metmuseum.org/public.jpg", "The Met")
+
+    def test_cma_artwork_route_downloads_only_reverified_cc0_work(self):
+        with patch(
+            "app._request_cma_artwork",
+            return_value={
+                "share_license_status": "CC0",
+                "images": {"print": {"url": "https://openaccess-cdn.clevelandart.org/201.4/print.jpg"}},
+                "title": "Cleveland Open Art",
+            },
+        ), patch("app._download_artwork_image", return_value=(png_bytes(), "png", "image/png")) as download:
+            response = self.client.get("/api/artworks/cma/201")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "image/png")
+        self.assertTrue(response.headers["Content-Disposition"].endswith("Cleveland_Open_Art.png"))
+        download.assert_called_once_with(
+            "https://openaccess-cdn.clevelandart.org/201.4/print.jpg",
+            "Cleveland Museum of Art",
+        )
+
+    def test_commons_artwork_route_downloads_only_reverified_public_domain_file(self):
+        with patch(
+            "app._request_commons_artwork",
+            return_value={
+                "license": "Public domain",
+                "image_url": "https://thumb.wikimedia.org/commons/open.jpg",
+                "title": "Commons Open Art",
+            },
+        ), patch("app._download_artwork_image", return_value=(png_bytes(), "png", "image/png")) as download:
+            response = self.client.get("/api/artworks/commons/301")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "image/png")
+        self.assertTrue(response.headers["Content-Disposition"].endswith("Commons_Open_Art.png"))
+        download.assert_called_once_with(
+            "https://thumb.wikimedia.org/commons/open.jpg",
+            "Wikimedia Commons",
+        )
+
+    def test_artwork_routes_reject_nonfree_cma_and_commons_records(self):
+        with patch(
+            "app._request_cma_artwork",
+            return_value={"share_license_status": "Copyrighted"},
+        ), patch(
+            "app._request_commons_artwork",
+            return_value={"license": None},
+        ), patch("app._download_artwork_image") as download:
+            cma_response = self.client.get("/api/artworks/cma/201")
+            commons_response = self.client.get("/api/artworks/commons/301")
+
+        self.assertEqual(cma_response.status_code, 404)
+        self.assertEqual(commons_response.status_code, 404)
+        download.assert_not_called()
 
     def test_frame_tv_preserves_compliant_dimensions_as_jpeg(self):
         for size in ((3488, 1962), (3504, 1971), (3840, 2160)):
