@@ -1,6 +1,6 @@
 # Pixelwork image tools
 
-A Docker-ready web app for image conversion and vectorization. Uploaded images are processed by the server running this app and returned as downloads; no external image-processing service is used.
+A Docker-ready web app for image conversion, vectorization, and background removal. Processing uses this app's server and browser only; no external image-processing service is used.
 
 ## Tools
 
@@ -8,10 +8,13 @@ A Docker-ready web app for image conversion and vectorization. Uploaded images a
 - **Resize image:** Fit an image within a maximum width and height while preserving its aspect ratio.
 - **Transparent PNG to SVG:** Vectorize transparent PNG artwork with VTracer. This creates vector paths; it does not embed the original PNG in an SVG wrapper.
 - **Dashed outline:** Extract the silhouette from a transparent PNG or vector SVG and export a dashed SVG or transparent PNG. Dash length, gap, color, and width can be adjusted.
+- **Background remover:** Create a transparent PNG cutout from a JPEG, PNG, or WebP photo. A restore brush lets you paint original pixels back into areas that should remain visible. This interactive tool processes one photo at a time; the cutout is generated on the server and brush edits/download happen in your browser.
 
-All tools support multiple files and folder uploads. Batch results are delivered as one ZIP, with folder paths retained. Uploads are limited to 100 files, 20 MB per file, and 200 MB per batch; generated batch output is capped at 500 MB. Images are limited to 40 million pixels. Outline extraction rasterizes artwork at up to 2,048 pixels per side; PNG outline exports are capped at 4,096 pixels on the longest side and 16 million pixels total. SVG outline inputs with external references, embedded images, or active content are rejected.
+All tools except the interactive background remover support multiple files and folder uploads. Batch results are delivered as one ZIP, with folder paths retained. Uploads are limited to 100 files, 20 MB per file, and 200 MB per batch; generated batch output is capped at 500 MB. Images are limited to 40 million pixels. Outline extraction rasterizes artwork at up to 2,048 pixels per side; PNG outline exports are capped at 4,096 pixels on the longest side and 16 million pixels total. SVG outline inputs with external references, embedded images, or active content are rejected.
 
 JPEG output flattens transparent areas onto white.
+
+The background remover uses the CPU-based U2Net model. The first removal downloads the model from the rembg GitHub release, so the server needs internet access on first use. Docker Compose stores the downloaded model in the `background-models` named volume so it is reused after container restarts and rebuilds. The model is not bundled in the Docker image.
 
 ## Run with Docker Compose
 
@@ -31,7 +34,7 @@ docker compose down
 
 ```sh
 docker build -t pixelwork .
-docker run --rm -p 8000:8000 pixelwork
+docker run --rm -p 8000:8000 -v pixelwork-models:/models/u2net pixelwork
 ```
 
 ## Run locally
@@ -53,4 +56,4 @@ python -m unittest discover -s tests
 
 ## Privacy and deployment
 
-Processing runs inside the server/container. Do not expose this service publicly without adding appropriate authentication, TLS termination, and deployment-level rate limiting.
+Image inference and conversion run inside the server/container. The background remover's restore brush and final PNG download run in the user's browser; images are not sent to a third-party image service. Do not expose this service publicly without adding appropriate authentication, TLS termination, and deployment-level rate limiting.

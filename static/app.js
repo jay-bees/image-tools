@@ -10,6 +10,9 @@ const resizeOptions = document.querySelector("#resize-options");
 const outlineOptions = document.querySelector("#outline-options");
 const formatNote = document.querySelector("#format-note");
 const statusMessage = document.querySelector("#status-message");
+const backgroundEditor = document.querySelector("#background-editor");
+const backgroundCanvas = document.querySelector("#background-canvas");
+const restoreBrushSize = document.querySelector("#restore-brush-size");
 
 const MAX_FILE_SIZE = 20 * 1024 * 1024;
 const MAX_BATCH_SIZE = 200 * 1024 * 1024;
@@ -51,12 +54,55 @@ const toolContent = {
     note: "PNG exports have a transparent background. Batch results download as one ZIP.",
     button: "Create outlines",
   },
+  background: {
+    kicker: "BACKGROUND REMOVER",
+    title: "Remove image background",
+    description: "Create a transparent cutout, then restore any subject details the model misses.",
+    accept: ".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp",
+    hint: "One JPEG, PNG, or WebP photo · 20 MB maximum",
+    note: "The first use downloads the model to the server. It is cached for later use.",
+    button: "Remove background",
+  },
 };
 
 let operation = "format";
 let selectedFiles = [];
+let backgroundReady = false;
+let backgroundSourceImage = null;
+let backgroundCutoutImage = null;
+let backgroundObjectUrls = [];
+let isRestoring = false;
+let lastBrushPoint = null;
+let isProcessing = false;
+
+function resetBackgroundEditor() {
+  backgroundReady = false;
+  backgroundSourceImage = null;
+  backgroundCutoutImage = null;
+  backgroundObjectUrls.forEach((url) => URL.revokeObjectURL(url));
+  backgroundObjectUrls = [];
+  backgroundEditor.hidden = true;
+  const context = backgroundCanvas.getContext("2d");
+  context.clearRect(0, 0, backgroundCanvas.width, backgroundCanvas.height);
+  backgroundCanvas.width = 0;
+  backgroundCanvas.height = 0;
+}
+
+function loadImage(blob) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const image = new Image();
+    image.onload = () => resolve({ image, url });
+    image.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Could not display the image. Try another file."));
+    };
+    image.src = url;
+  });
+}
 
 function isBatchSelection() {
+  if (operation === "background") return false;
   return selectedFiles.length > 1 || selectedFiles.some(({ relativePath }) => /[\\/]/.test(relativePath));
 }
 
@@ -64,6 +110,7 @@ function isSupportedFile(file, tool) {
   const extension = file.name.split(".").pop().toLowerCase();
   if (tool === "svg") return extension === "png" && (!file.type || file.type === "image/png");
   if (tool === "outline") return ["png", "svg"].includes(extension);
+  if (tool === "background") return ["png", "jpg", "jpeg", "webp"].includes(extension);
   return ["png", "jpg", "jpeg", "webp", "gif", "tif", "tiff", "bmp"].includes(extension);
 }
 
@@ -75,10 +122,15 @@ function updateSelection() {
     : totalSize < 1024 * 1024
       ? `${(totalSize / 1024).toFixed(0)} KB`
       : `${(totalSize / (1024 * 1024)).toFixed(2)} MB`;
-  document.querySelector("#file-name").textContent = `${count} ${count === 1 ? "file" : "files"} selected`;
-  document.querySelector("#file-size").textContent = `${formattedSize} · folder paths retained in ZIP`;
+  document.querySelector("#file-name").textContent = operation === "background" && count
+    ? selectedFiles[0].file.name
+    : `${count} ${count === 1 ? "file" : "files"} selected`;
+  document.querySelector("#file-size").textContent = operation === "background"
+    ? `${formattedSize} · one image at a time`
+    : `${formattedSize} · folder paths retained in ZIP`;
 
   const fileList = document.querySelector("#file-list");
+  fileList.hidden = operation === "background";
   fileList.replaceChildren();
   selectedFiles.forEach(({ file, relativePath }) => {
     const item = document.createElement("li");
@@ -91,16 +143,24 @@ function updateSelection() {
   });
 
   previewRow.hidden = count === 0;
-  convertButton.disabled = count === 0;
-  document.querySelector("#button-label").textContent = isBatchSelection()
-    ? "Export ZIP"
-    : toolContent[operation].button;
+  convertButton.disabled = count === 0 || isProcessing;
+  uploadBox.setAttribute(
+    "aria-label",
+    operation === "background" ? "Select or drop one photo" : "Select or drop multiple images and folders",
+  );
+  document.querySelector("#button-label").textContent = backgroundReady
+    ? "Download transparent PNG"
+    : isBatchSelection()
+      ? "Export ZIP"
+      : toolContent[operation].button;
   document.querySelector("#upload-main").textContent = count
-    ? "Drop more files or folders to add them"
-    : "Drop multiple images or folders here";
+    ? operation === "background" ? "Remove this photo or choose another" : "Drop more files or folders to add them"
+    : operation === "background" ? "Drop a photo here" : "Drop multiple images or folders here";
 }
 
 function setOperation(nextOperation) {
+  if (operation === nextOperation) return;
+  resetBackgroundEditor();
   operation = nextOperation;
   const content = toolContent[operation];
   tabs.forEach((tab) => {
@@ -114,18 +174,24 @@ function setOperation(nextOperation) {
   document.querySelector("#tool-description").textContent = content.description;
   document.querySelector("#upload-hint").textContent = content.hint;
   fileInput.accept = content.accept;
-  formatOptions.hidden = operation === "svg" || operation === "outline";
+  fileInput.multiple = operation !== "background";
+  document.querySelector("#browse-folder").hidden = operation === "background";
+  formatOptions.hidden = operation === "svg" || operation === "outline" || operation === "background";
   resizeOptions.hidden = operation !== "resize";
   outlineOptions.hidden = operation !== "outline";
   formatNote.textContent = content.note;
+  backgroundEditor.hidden = true;
   statusMessage.textContent = "";
   statusMessage.classList.remove("success");
 
-  const compatibleFiles = selectedFiles.filter(({ file }) => isSupportedFile(file, operation));
-  if (compatibleFiles.length !== selectedFiles.length) {
-    selectedFiles = compatibleFiles;
+  let compatibleFiles = selectedFiles.filter(({ file }) => isSupportedFile(file, operation));
+  if (operation === "background" && compatibleFiles.length > 1) {
+    compatibleFiles = compatibleFiles.slice(0, 1);
+    statusMessage.textContent = "Background removal works with one image at a time; extra selections were removed.";
+  } else if (compatibleFiles.length !== selectedFiles.length) {
     statusMessage.textContent = "Some selected files were removed because this tool does not support them.";
   }
+  if (compatibleFiles.length !== selectedFiles.length) selectedFiles = compatibleFiles;
   updateSelection();
 }
 
@@ -142,6 +208,10 @@ function addFiles(items) {
       skipped += 1;
       continue;
     }
+    if (operation === "background" && selectedFiles.length >= 1) {
+      skipped += 1;
+      continue;
+    }
     const totalSize = selectedFiles.reduce((sum, selected) => sum + selected.file.size, 0);
     if (selectedFiles.length >= MAX_BATCH_FILES || totalSize + file.size > MAX_BATCH_SIZE) {
       skipped += 1;
@@ -149,6 +219,7 @@ function addFiles(items) {
     }
     selectedFiles.push({ file, relativePath });
     knownFiles.add(key);
+    resetBackgroundEditor();
   }
   updateSelection();
   statusMessage.classList.remove("success");
@@ -158,12 +229,121 @@ function addFiles(items) {
 }
 
 function clearFiles() {
+  resetBackgroundEditor();
   selectedFiles = [];
   fileInput.value = "";
   folderInput.value = "";
   updateSelection();
   statusMessage.textContent = "";
 }
+
+function makeBrushPath(start, end, radius) {
+  const path = new Path2D();
+  const distance = Math.hypot(end.x - start.x, end.y - start.y);
+  const steps = Math.max(1, Math.ceil(distance / Math.max(radius / 2, 1)));
+  for (let index = 0; index <= steps; index += 1) {
+    const progress = index / steps;
+    const x = start.x + (end.x - start.x) * progress;
+    const y = start.y + (end.y - start.y) * progress;
+    path.moveTo(x + radius, y);
+    path.arc(x, y, radius, 0, Math.PI * 2);
+  }
+  return path;
+}
+
+function canvasPoint(event) {
+  const bounds = backgroundCanvas.getBoundingClientRect();
+  return {
+    x: (event.clientX - bounds.left) * backgroundCanvas.width / bounds.width,
+    y: (event.clientY - bounds.top) * backgroundCanvas.height / bounds.height,
+  };
+}
+
+function restoreBrushStroke(start, end) {
+  const radius = Number(restoreBrushSize.value) / 2;
+  const context = backgroundCanvas.getContext("2d");
+  context.save();
+  context.clip(makeBrushPath(start, end, radius));
+  context.drawImage(backgroundSourceImage, 0, 0, backgroundCanvas.width, backgroundCanvas.height);
+  context.restore();
+}
+
+async function showBackgroundEditor(file, cutoutBlob) {
+  resetBackgroundEditor();
+  try {
+    const source = await loadImage(file);
+    backgroundSourceImage = source.image;
+    backgroundObjectUrls.push(source.url);
+    const cutout = await loadImage(cutoutBlob);
+    backgroundCutoutImage = cutout.image;
+    backgroundObjectUrls.push(cutout.url);
+  } catch (error) {
+    resetBackgroundEditor();
+    throw error;
+  }
+
+  backgroundCanvas.width = backgroundCutoutImage.naturalWidth;
+  backgroundCanvas.height = backgroundCutoutImage.naturalHeight;
+  backgroundCanvas.getContext("2d").drawImage(
+    backgroundCutoutImage,
+    0,
+    0,
+    backgroundCanvas.width,
+    backgroundCanvas.height,
+  );
+  backgroundReady = true;
+  backgroundEditor.hidden = false;
+  updateSelection();
+}
+
+function downloadBackgroundPng() {
+  return new Promise((resolve, reject) => {
+    backgroundCanvas.toBlob((blob) => {
+      if (!blob) {
+        reject(new Error("Could not create the PNG download. Try a smaller image."));
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const sourceName = selectedFiles[0].file.name.replace(/\.[^.]+$/, "");
+      link.href = url;
+      link.download = `${sourceName}-background-removed.png`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      resolve();
+    }, "image/png");
+  });
+}
+
+backgroundCanvas.addEventListener("pointerdown", (event) => {
+  if (!backgroundReady) return;
+  event.preventDefault();
+  backgroundCanvas.setPointerCapture(event.pointerId);
+  isRestoring = true;
+  lastBrushPoint = canvasPoint(event);
+  restoreBrushStroke(lastBrushPoint, lastBrushPoint);
+});
+backgroundCanvas.addEventListener("pointermove", (event) => {
+  if (!isRestoring || !lastBrushPoint) return;
+  const point = canvasPoint(event);
+  restoreBrushStroke(lastBrushPoint, point);
+  lastBrushPoint = point;
+});
+for (const eventName of ["pointerup", "pointercancel", "lostpointercapture"]) {
+  backgroundCanvas.addEventListener(eventName, () => {
+    isRestoring = false;
+    lastBrushPoint = null;
+  });
+}
+restoreBrushSize.addEventListener("input", () => {
+  document.querySelector("#restore-brush-value").textContent = `${restoreBrushSize.value} px`;
+});
+document.querySelector("#reset-background-edits").addEventListener("click", () => {
+  if (!backgroundCutoutImage) return;
+  const context = backgroundCanvas.getContext("2d");
+  context.clearRect(0, 0, backgroundCanvas.width, backgroundCanvas.height);
+  context.drawImage(backgroundCutoutImage, 0, 0);
+});
 
 function fileEntryToFile(entry) {
   return new Promise((resolve, reject) => entry.file(resolve, reject));
@@ -243,22 +423,43 @@ uploadBox.addEventListener("drop", async (event) => {
 });
 
 convertButton.addEventListener("click", async () => {
-  if (!selectedFiles.length) return;
+  if (!selectedFiles.length || isProcessing) return;
   const filesForExport = [...selectedFiles];
   const operationForExport = operation;
   const batch = filesForExport.length > 1 || filesForExport.some(({ relativePath }) => /[\\/]/.test(relativePath));
+  if (operationForExport === "background" && backgroundReady) {
+    isProcessing = true;
+    updateSelection();
+    try {
+      await downloadBackgroundPng();
+      statusMessage.textContent = "Your transparent PNG download is ready.";
+      statusMessage.classList.add("success");
+    } catch (error) {
+      statusMessage.textContent = error.message || "Could not create the PNG download.";
+      statusMessage.classList.remove("success");
+    } finally {
+      isProcessing = false;
+      updateSelection();
+    }
+    return;
+  }
   const outputFormat = operationForExport === "outline"
     ? document.querySelector("#outline-format").value
     : operationForExport === "svg"
       ? "svg"
       : document.querySelector("#format-select").value;
   const formData = new FormData();
-  formData.append("operation", operationForExport === "outline" ? "dashed_outline" : operationForExport);
-  filesForExport.forEach(({ file, relativePath }) => {
-    formData.append("images", file, file.name);
-    formData.append("relative_paths", relativePath);
-  });
-  if (operationForExport !== "svg" && operationForExport !== "outline") {
+  const endpoint = operationForExport === "background" ? "/api/background/remove" : "/api/convert";
+  if (operationForExport === "background") {
+    formData.append("image", filesForExport[0].file, filesForExport[0].file.name);
+  } else {
+    formData.append("operation", operationForExport === "outline" ? "dashed_outline" : operationForExport);
+    filesForExport.forEach(({ file, relativePath }) => {
+      formData.append("images", file, file.name);
+      formData.append("relative_paths", relativePath);
+    });
+  }
+  if (operationForExport !== "svg" && operationForExport !== "outline" && operationForExport !== "background") {
     formData.append("format", outputFormat);
   }
   if (operationForExport === "resize") {
@@ -273,17 +474,27 @@ convertButton.addEventListener("click", async () => {
     formData.append("color", document.querySelector("#stroke-color").value);
   }
 
-  convertButton.disabled = true;
+  isProcessing = true;
+  updateSelection();
   document.querySelector("#button-label").textContent = "Working…";
   statusMessage.classList.remove("success");
-  statusMessage.textContent = `Processing ${filesForExport.length} file${filesForExport.length === 1 ? "" : "s"} on the server…`;
+  statusMessage.textContent = operationForExport === "background"
+    ? "Removing the background on the server. First use may take longer while the model downloads…"
+    : `Processing ${filesForExport.length} file${filesForExport.length === 1 ? "" : "s"} on the server…`;
   try {
-    const response = await fetch("/api/convert", { method: "POST", body: formData });
+    const response = await fetch(endpoint, { method: "POST", body: formData });
     if (!response.ok) {
       const result = await response.json();
       throw new Error(result.error || "Conversion failed. Please try again.");
     }
     const blob = await response.blob();
+    if (operationForExport === "background") {
+      if (operation !== operationForExport || selectedFiles[0]?.file !== filesForExport[0].file) return;
+      await showBackgroundEditor(filesForExport[0].file, blob);
+      statusMessage.textContent = "Cutout ready. Paint over details you want to restore, then download the PNG.";
+      statusMessage.classList.add("success");
+      return;
+    }
     const downloadUrl = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = downloadUrl;
@@ -301,10 +512,8 @@ convertButton.addEventListener("click", async () => {
   } catch (error) {
     statusMessage.textContent = error.message || "Something went wrong. Please try again.";
   } finally {
-    convertButton.disabled = selectedFiles.length === 0;
-    document.querySelector("#button-label").textContent = isBatchSelection()
-      ? "Export ZIP"
-      : toolContent[operation].button;
+    isProcessing = false;
+    updateSelection();
   }
 });
 

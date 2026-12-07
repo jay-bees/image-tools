@@ -6,6 +6,7 @@ from pathlib import Path
 from pathlib import PurePosixPath
 import re
 from tempfile import SpooledTemporaryFile
+from threading import Lock
 import zipfile
 
 import cairosvg
@@ -16,6 +17,8 @@ from defusedxml import ElementTree as SafeElementTree
 from defusedxml.common import DefusedXmlException
 from flask import Flask, jsonify, render_template, request, send_file
 from PIL import Image, UnidentifiedImageError
+from rembg import new_session, remove as rembg_remove
+from requests.exceptions import RequestException
 from werkzeug.exceptions import RequestEntityTooLarge
 from werkzeug.utils import secure_filename
 from xml.etree.ElementTree import ParseError
@@ -36,6 +39,7 @@ MAX_OUTLINE_PNG_PIXELS = 16_000_000
 MAX_UPLOAD_FILE_SIZE = 20 * 1024 * 1024
 MAX_BATCH_FILES = 100
 MAX_BATCH_OUTPUT_SIZE = 500 * 1024 * 1024
+BACKGROUND_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
 MAX_SVG_NUMBER = re.compile(r"[-+]?(?:\d*\.)?\d+(?:[eE][-+]?\d+)?")
 SVG_EXTERNAL_REFERENCE = re.compile(r"url\(\s*(['\"]?)(?!#)[^)]*\)", re.IGNORECASE)
 SVG_DIMENSION = re.compile(r"^\s*([-+]?(?:\d*\.)?\d+(?:[eE][-+]?\d+)?)(px|in|cm|mm|pt|pc)?\s*$")
@@ -54,6 +58,9 @@ SVG_FORBIDDEN_ELEMENTS = {
     "set",
     "video",
 }
+_BACKGROUND_SESSION = None
+_BACKGROUND_SESSION_LOCK = Lock()
+_BACKGROUND_INFERENCE_LOCK = Lock()
 
 
 @app.get("/")
@@ -66,9 +73,33 @@ def health():
     return jsonify(status="ok")
 
 
+def _background_session():
+    global _BACKGROUND_SESSION
+    if _BACKGROUND_SESSION is None:
+        with _BACKGROUND_SESSION_LOCK:
+            if _BACKGROUND_SESSION is None:
+                _BACKGROUND_SESSION = new_session("u2net")
+    return _BACKGROUND_SESSION
+
+
+def _background_cutout(image: Image.Image) -> bytes:
+    with _BACKGROUND_INFERENCE_LOCK:
+        cutout = rembg_remove(
+            image.convert("RGB"),
+            session=_background_session(),
+            putalpha=True,
+            post_process_mask=True,
+        )
+    if not isinstance(cutout, Image.Image):
+        raise RuntimeError("The background model returned an unsupported image result.")
+    output = BytesIO()
+    cutout.save(output, format="PNG")
+    return output.getvalue()
+
+
 @app.errorhandler(RequestEntityTooLarge)
 def request_too_large(_error):
-    return jsonify(error="Batch upload is too large. Maximum total upload size is 200 MB."), 413
+    return jsonify(error="Upload is too large. Maximum total upload size is 200 MB."), 413
 
 
 def _read_image(image_data):
@@ -286,7 +317,7 @@ def _process_image(image_data: bytes, filename: str, operation: str) -> tuple[by
                 max_colors=16,
                 filter_speckle=4,
             ).convert_bytes(image_data, format="png")
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RequestException, RuntimeError, ValueError):
             raise ValueError("The PNG could not be vectorized. Try a smaller or simpler image.") from None
         return svg.encode("utf-8"), _download_name(filename, "svg"), "image/svg+xml"
 
@@ -422,6 +453,38 @@ def convert():
     )
     response.call_on_close(archive.close)
     return response
+
+
+@app.post("/api/background/remove")
+def remove_background():
+    uploads = request.files.getlist("image")
+    if len(uploads) != 1 or not uploads[0].filename:
+        return jsonify(error="Choose one image to remove its background."), 400
+    image_data = uploads[0].read(MAX_UPLOAD_FILE_SIZE + 1)
+    if len(image_data) > MAX_UPLOAD_FILE_SIZE:
+        return jsonify(error="Files must be 20 MB or smaller."), 400
+    try:
+        image = _read_image(image_data)
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    if image.format not in BACKGROUND_IMAGE_FORMATS:
+        return jsonify(error="Choose a JPEG, PNG, or WebP photo."), 400
+
+    try:
+        result = _background_cutout(image)
+    except (OSError, RuntimeError, ValueError):
+        app.logger.exception("Background removal failed.")
+        return jsonify(
+            error="Background removal failed. Check server logs and model download access, then try again."
+        ), 503
+
+    safe_name = secure_filename(Path(uploads[0].filename).stem) or "image"
+    return send_file(
+        BytesIO(result),
+        mimetype="image/png",
+        as_attachment=True,
+        download_name=f"{safe_name}-background-removed.png",
+    )
 
 
 if __name__ == "__main__":

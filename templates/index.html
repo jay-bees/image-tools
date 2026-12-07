@@ -14,14 +14,14 @@
         <span class="brand-mark" aria-hidden="true">p</span>
         <span>pixelwork</span>
       </a>
-      <div class="privacy-note"><span class="status-dot"></span> Files stay on this server</div>
+      <div class="privacy-note"><span class="status-dot"></span> No third-party image service</div>
     </header>
 
     <main>
       <section class="intro">
         <p class="eyebrow">A small toolbox for better images</p>
         <h1>Make your images<br><span>work harder.</span></h1>
-        <p class="intro-copy">Convert, resize, and vectorize your images in a few clicks. No account, no fuss.</p>
+        <p class="intro-copy">Convert, resize, vectorize, and remove image backgrounds in a few clicks. No account, no fuss.</p>
       </section>
 
       <section class="workspace" aria-label="Image conversion tools">
@@ -38,7 +38,10 @@
           <button class="tool-tab" type="button" role="tab" id="tab-outline" aria-selected="false" aria-controls="tool-panel" data-operation="outline">
             <span class="tool-icon">┄</span><span><strong>Dashed outline</strong><small>PNG or SVG to dashed SVG</small></span><span class="tab-arrow">→</span>
           </button>
-          <div class="tool-footnote"><span aria-hidden="true">✦</span> Processing happens locally on this server.</div>
+          <button class="tool-tab" type="button" role="tab" id="tab-background" aria-selected="false" aria-controls="tool-panel" data-operation="background">
+            <span class="tool-icon">◌</span><span><strong>Background remover</strong><small>Transparent PNG cutout</small></span><span class="tab-arrow">→</span>
+          </button>
+          <div class="tool-footnote"><span aria-hidden="true">✦</span> Processing stays on your server or device.</div>
         </div>
 
         <section class="tool-panel" id="tool-panel" role="tabpanel" aria-labelledby="tab-format">
@@ -103,6 +106,18 @@
           </div>
           <div class="format-note" id="format-note">Transparent pixels are preserved when exporting to PNG or WebP.</div>
 
+          <div class="background-editor" id="background-editor" hidden>
+            <div class="background-preview">
+              <canvas id="background-canvas" aria-label="Background-removed preview. Paint over areas to restore original pixels." role="img"></canvas>
+            </div>
+            <div class="restore-controls">
+              <label for="restore-brush-size">Restore brush <span id="restore-brush-value">60 px</span></label>
+              <input id="restore-brush-size" type="range" min="8" max="240" value="60">
+              <button type="button" class="browse-button secondary" id="reset-background-edits">Reset brush edits</button>
+            </div>
+            <p class="restore-hint">Paint over details you want to keep. The brush restores pixels from the original photo.</p>
+          </div>
+
           <div class="action-row">
             <span class="secure-note"><span aria-hidden="true">◈</span> Private by design</span>
             <button type="button" class="convert-button" id="convert-button" disabled>
@@ -115,7 +130,7 @@
 
       <footer>
         <span>PIXELWORK <span class="footer-divider">/</span> IMAGE TOOLS</span>
-        <span>Simple tools. Processed on this server.</span>
+        <span>Simple tools. No external image service.</span>
       </footer>
     </main>
   </body>

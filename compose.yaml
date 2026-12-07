@@ -5,4 +5,9 @@ services:
       dockerfile: Dockerfile
     ports:
       - "8000:8000"
+    volumes:
+      - background-models:/models/u2net
     restart: unless-stopped
+
+volumes:
+  background-models:

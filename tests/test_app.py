@@ -1,10 +1,11 @@
 import io
 import unittest
 import zipfile
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from app import app
+from app import _background_cutout, app
 
 
 def png_bytes(mode="RGBA", color=(40, 120, 80, 255), size=(20, 20)):
@@ -48,6 +49,13 @@ class ImageToolTests(unittest.TestCase):
             data,
             filename=filename,
             **options,
+        )
+
+    def post_background(self, data, filename="photo.png"):
+        return self.client.post(
+            "/api/background/remove",
+            data={"image": (io.BytesIO(data), filename)},
+            content_type="multipart/form-data",
         )
 
     def post_batch(self, operation, images, **fields):
@@ -114,6 +122,70 @@ class ImageToolTests(unittest.TestCase):
         self.assertIn(b"PNG to SVG", response.data)
         self.assertIn(b"Choose folder", response.data)
         self.assertIn(b"transparent raster", response.data)
+        self.assertIn(b"Background remover", response.data)
+
+    @patch("app._background_cutout")
+    def test_background_removal_returns_transparent_png(self, remove_cutout):
+        cutout = Image.new("RGBA", (20, 20), (40, 120, 80, 0))
+        cutout.putpixel((10, 10), (40, 120, 80, 255))
+        output = io.BytesIO()
+        cutout.save(output, format="PNG")
+        remove_cutout.return_value = output.getvalue()
+
+        response = self.post_background(png_bytes())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "image/png")
+        self.assertTrue(response.headers["Content-Disposition"].endswith("photo-background-removed.png"))
+        with Image.open(io.BytesIO(response.data)) as result:
+            self.assertEqual(result.mode, "RGBA")
+            self.assertEqual(result.getpixel((0, 0))[3], 0)
+            self.assertEqual(result.getpixel((10, 10))[3], 255)
+        remove_cutout.assert_called_once()
+
+    def test_background_removal_rejects_unsupported_images(self):
+        response = self.post_background(b"not an image")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("supported image", response.get_json()["error"])
+
+    def test_background_removal_requires_one_supported_photo(self):
+        gif = Image.new("RGB", (4, 4), "red")
+        stream = io.BytesIO()
+        gif.save(stream, format="GIF")
+        response = self.post_background(stream.getvalue(), filename="photo.gif")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("JPEG, PNG, or WebP", response.get_json()["error"])
+
+        response = self.client.post(
+            "/api/background/remove",
+            data={
+                "image": [
+                    (io.BytesIO(png_bytes()), "first.png"),
+                    (io.BytesIO(png_bytes()), "second.png"),
+                ],
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("one image", response.get_json()["error"])
+
+    def test_background_cutout_applies_the_local_model_mask(self):
+        class FakeSession:
+            def predict(self, image):
+                mask = Image.new("L", image.size, 0)
+                ImageDraw.Draw(mask).ellipse((16, 16, 48, 48), fill=255)
+                return [mask]
+
+        with patch("app._background_session", return_value=FakeSession()):
+            with Image.open(io.BytesIO(png_bytes(size=(64, 64)))) as source:
+                output = _background_cutout(source)
+
+        with Image.open(io.BytesIO(output)) as result:
+            self.assertEqual(result.format, "PNG")
+            self.assertEqual(result.mode, "RGBA")
+            self.assertEqual(result.getpixel((32, 32))[3], 255)
+            self.assertEqual(result.getpixel((0, 0))[3], 0)
+
 
     def test_jpeg_flattens_transparency_to_white(self):
         response = self.post_image("format", transparent_artwork_bytes(), format="jpeg")
