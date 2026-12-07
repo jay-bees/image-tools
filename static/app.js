@@ -10,6 +10,14 @@ const resizeOptions = document.querySelector("#resize-options");
 const outlineOptions = document.querySelector("#outline-options");
 const formatNote = document.querySelector("#format-note");
 const statusMessage = document.querySelector("#status-message");
+const artBrowser = document.querySelector("#art-browser");
+const artSearchForm = document.querySelector("#art-search-form");
+const artQuery = document.querySelector("#art-query");
+const artCategory = document.querySelector("#art-category");
+const artSearchButton = document.querySelector("#art-search-button");
+const artStatus = document.querySelector("#art-status");
+const artResults = document.querySelector("#art-results");
+const artLoadMore = document.querySelector("#art-load-more");
 const backgroundEditor = document.querySelector("#background-editor");
 const backgroundCanvas = document.querySelector("#background-canvas");
 const restoreBrushSize = document.querySelector("#restore-brush-size");
@@ -35,6 +43,15 @@ const toolContent = {
     hint: "Up to 100 files · 20 MB each · 200 MB per batch",
     note: "Choose an output format. JPEG exports use a white background.",
     button: "Resize images",
+  },
+  frame: {
+    kicker: "FRAME TV PREP",
+    title: "Create Frame TV images",
+    description: "Center-crop landscape photos to exact Frame TV dimensions and export as JPG.",
+    accept: "image/*",
+    hint: "Up to 100 images · 20 MB each · 200 MB per batch",
+    note: "Landscape only; center-cropped to 16:9. JPG dimensions use width 16×n and height 9×n, minimum 3472 × 1953. Smaller photos are upscaled; larger ones use the biggest compliant size they support.",
+    button: "Create Frame TV JPGs",
   },
   svg: {
     kicker: "VECTOR TRACER",
@@ -74,6 +91,10 @@ let backgroundObjectUrls = [];
 let isRestoring = false;
 let lastBrushPoint = null;
 let isProcessing = false;
+let artSearchPage = 1;
+let artSearchKey = "";
+let artHasMore = false;
+let isArtSearching = false;
 
 function resetBackgroundEditor() {
   backgroundReady = false;
@@ -156,6 +177,154 @@ function updateSelection() {
   document.querySelector("#upload-main").textContent = count
     ? operation === "background" ? "Remove this photo or choose another" : "Drop more files or folders to add them"
     : operation === "background" ? "Drop a photo here" : "Drop multiple images or folders here";
+  artResults.querySelectorAll("button[data-art-id]").forEach((button) => {
+    button.disabled = isProcessing;
+  });
+}
+
+function renderArtResults(results, append = false) {
+  if (!append) artResults.replaceChildren();
+  results.forEach((artwork) => {
+    const card = document.createElement("article");
+    card.className = "art-card";
+    const imageBox = document.createElement("div");
+    imageBox.className = "art-card-image";
+    if (artwork.thumbnail) {
+      const image = document.createElement("img");
+      image.src = artwork.thumbnail;
+      image.alt = artwork.title;
+      image.loading = "lazy";
+      image.referrerPolicy = "no-referrer";
+      image.addEventListener("error", () => {
+        image.remove();
+        imageBox.textContent = "Public-domain artwork";
+      }, { once: true });
+      imageBox.append(image);
+    } else {
+      imageBox.textContent = "Public-domain artwork";
+    }
+
+    const body = document.createElement("div");
+    body.className = "art-card-body";
+    const title = document.createElement("p");
+    title.className = "art-card-title";
+    title.textContent = artwork.title;
+    title.title = artwork.title;
+    const metadata = document.createElement("p");
+    metadata.className = "art-card-meta";
+    metadata.textContent = [artwork.artist, artwork.date].filter(Boolean).join(" · ");
+    const source = document.createElement("a");
+    source.className = "art-card-source";
+    source.href = artwork.detail_url;
+    source.target = "_blank";
+    source.rel = "noopener noreferrer";
+    source.textContent = artwork.provider === "met" ? "The Met · Public domain" : "AIC · Public domain";
+    const action = document.createElement(artwork.provider === "met" ? "button" : "a");
+    action.className = "browse-button secondary";
+    if (artwork.provider === "met") {
+      action.type = "button";
+      action.dataset.artId = String(artwork.id);
+      action.dataset.artTitle = artwork.title;
+      action.textContent = "Add to Frame TV";
+      action.disabled = isProcessing;
+    } else {
+      action.href = artwork.detail_url;
+      action.target = "_blank";
+      action.rel = "noopener noreferrer";
+      action.textContent = "Open AIC to download";
+      action.setAttribute("aria-label", `Open ${artwork.title} at the Art Institute of Chicago`);
+    }
+    body.append(title, metadata, source, action);
+    card.append(imageBox, body);
+    artResults.append(card);
+  });
+  artLoadMore.hidden = !artHasMore;
+}
+
+async function searchArtworks(append = false) {
+  if (isArtSearching) return;
+  const query = artQuery.value.trim();
+  const category = artCategory.value;
+  if (!query && !category) {
+    artStatus.textContent = "Enter a search term or choose a category.";
+    return;
+  }
+  const searchKey = `${category}\u0000${query}`;
+  const loadNextPage = append && searchKey === artSearchKey;
+  const page = loadNextPage ? artSearchPage + 1 : 1;
+  if (!loadNextPage) {
+    artHasMore = false;
+    artResults.replaceChildren();
+    artLoadMore.hidden = true;
+  }
+
+  isArtSearching = true;
+  artSearchButton.disabled = true;
+  artLoadMore.disabled = true;
+  artStatus.textContent = "Searching The Met and the Art Institute…";
+  try {
+    const params = new URLSearchParams({ q: query, category, page: String(page) });
+    const response = await fetch(`/api/art/search?${params}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Art search failed.");
+    const results = Array.isArray(data.results) ? data.results : [];
+    artHasMore = Boolean(data.has_more);
+    artSearchPage = page;
+    artSearchKey = searchKey;
+    renderArtResults(results, loadNextPage);
+    const errors = Array.isArray(data.errors)
+      ? data.errors.map(({ source, message }) => `${source}: ${message}`)
+      : [];
+    artStatus.textContent = errors.length
+      ? errors.join(" ")
+      : results.length
+        ? `${results.length} public-domain work${results.length === 1 ? "" : "s"} found.`
+        : "No matching public-domain works were found.";
+  } catch (error) {
+    artStatus.textContent = error.message || "Art search failed. Please try again.";
+  } finally {
+    isArtSearching = false;
+    artSearchButton.disabled = false;
+    artLoadMore.disabled = false;
+  }
+}
+
+async function addMetArtwork(objectId, title) {
+  if (isProcessing || operation !== "frame") return;
+  isProcessing = true;
+  updateSelection();
+  artStatus.textContent = `Downloading “${title}” from The Met…`;
+  try {
+    const response = await fetch(`/api/artworks/met/${encodeURIComponent(objectId)}`);
+    if (!response.ok) {
+      const result = await response.json();
+      throw new Error(result.error || "The Met artwork could not be added.");
+    }
+    const blob = await response.blob();
+    if (blob.size > MAX_FILE_SIZE) throw new Error("The selected artwork exceeds the 20 MB image limit.");
+    if (operation !== "frame") return;
+    const extension = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" }[blob.type];
+    if (!extension) throw new Error("The Met returned an unsupported image format.");
+    const safeTitle = title.replace(/[\\/:*?"<>|]+/g, "-").trim().slice(0, 100) || "met-artwork";
+    const filename = `${safeTitle}.${extension}`;
+    if (selectedFiles.some(({ file: selected }) => (
+      selected.name === filename && selected.lastModified === Number(objectId)
+    ))) {
+      artStatus.textContent = `“${title}” is already in your selection.`;
+      return;
+    }
+    const file = new File([blob], filename, { type: blob.type, lastModified: Number(objectId) });
+    if (!addFiles([{ file, relativePath: file.name }])) {
+      artStatus.textContent = statusMessage.textContent || "The artwork could not be added. Remove files and try again.";
+      return;
+    }
+    artStatus.textContent = `“${title}” added. Select more art or export your Frame TV image.`;
+  } catch (error) {
+    artStatus.textContent = error.message || "The Met artwork could not be added.";
+  } finally {
+    isProcessing = false;
+    updateSelection();
+  }
 }
 
 function setOperation(nextOperation) {
@@ -176,10 +345,11 @@ function setOperation(nextOperation) {
   fileInput.accept = content.accept;
   fileInput.multiple = operation !== "background";
   document.querySelector("#browse-folder").hidden = operation === "background";
-  formatOptions.hidden = operation === "svg" || operation === "outline" || operation === "background";
+  formatOptions.hidden = operation === "svg" || operation === "outline" || operation === "background" || operation === "frame";
   resizeOptions.hidden = operation !== "resize";
   outlineOptions.hidden = operation !== "outline";
   formatNote.textContent = content.note;
+  artBrowser.hidden = operation !== "frame";
   backgroundEditor.hidden = true;
   statusMessage.textContent = "";
   statusMessage.classList.remove("success");
@@ -200,6 +370,7 @@ function addFiles(items) {
     selectedFiles.map(({ file, relativePath }) => `${relativePath}:${file.size}:${file.lastModified}`),
   );
   let skipped = 0;
+  let added = 0;
   for (const item of items) {
     const { file, relativePath = file.name } = item;
     const key = `${relativePath}:${file.size}:${file.lastModified}`;
@@ -219,6 +390,7 @@ function addFiles(items) {
     }
     selectedFiles.push({ file, relativePath });
     knownFiles.add(key);
+    added += 1;
     resetBackgroundEditor();
   }
   updateSelection();
@@ -226,6 +398,7 @@ function addFiles(items) {
   statusMessage.textContent = skipped
     ? `${skipped} file${skipped === 1 ? "" : "s"} skipped (unsupported, over the size limit, or batch is full).`
     : "";
+  return added;
 }
 
 function clearFiles() {
@@ -373,6 +546,16 @@ async function collectEntry(entry, parentPath = "") {
 }
 
 tabs.forEach((tab) => tab.addEventListener("click", () => setOperation(tab.dataset.operation)));
+artSearchForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  searchArtworks();
+});
+artLoadMore.addEventListener("click", () => searchArtworks(true));
+artResults.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-art-id]");
+  if (!button || button.disabled) return;
+  addMetArtwork(button.dataset.artId, button.dataset.artTitle);
+});
 fileInput.addEventListener("change", () => {
   addFiles([...fileInput.files].map((file) => ({ file, relativePath: file.name })));
   fileInput.value = "";
@@ -443,23 +626,35 @@ convertButton.addEventListener("click", async () => {
     }
     return;
   }
-  const outputFormat = operationForExport === "outline"
-    ? document.querySelector("#outline-format").value
-    : operationForExport === "svg"
-      ? "svg"
-      : document.querySelector("#format-select").value;
+  const outputFormat = operationForExport === "frame"
+    ? "jpg"
+    : operationForExport === "outline"
+      ? document.querySelector("#outline-format").value
+      : operationForExport === "svg"
+        ? "svg"
+        : document.querySelector("#format-select").value;
   const formData = new FormData();
   const endpoint = operationForExport === "background" ? "/api/background/remove" : "/api/convert";
   if (operationForExport === "background") {
     formData.append("image", filesForExport[0].file, filesForExport[0].file.name);
   } else {
-    formData.append("operation", operationForExport === "outline" ? "dashed_outline" : operationForExport);
+    const apiOperation = operationForExport === "outline"
+      ? "dashed_outline"
+      : operationForExport === "frame"
+        ? "frame_tv"
+        : operationForExport;
+    formData.append("operation", apiOperation);
     filesForExport.forEach(({ file, relativePath }) => {
       formData.append("images", file, file.name);
       formData.append("relative_paths", relativePath);
     });
   }
-  if (operationForExport !== "svg" && operationForExport !== "outline" && operationForExport !== "background") {
+  if (
+    operationForExport !== "svg"
+    && operationForExport !== "outline"
+    && operationForExport !== "background"
+    && operationForExport !== "frame"
+  ) {
     formData.append("format", outputFormat);
   }
   if (operationForExport === "resize") {

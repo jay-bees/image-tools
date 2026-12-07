@@ -14,14 +14,14 @@
         <span class="brand-mark" aria-hidden="true">p</span>
         <span>pixelwork</span>
       </a>
-      <div class="privacy-note"><span class="status-dot"></span> No third-party image service</div>
+      <div class="privacy-note"><span class="status-dot"></span> Your images stay on this server</div>
     </header>
 
     <main>
       <section class="intro">
         <p class="eyebrow">A small toolbox for better images</p>
         <h1>Make your images<br><span>work harder.</span></h1>
-        <p class="intro-copy">Convert, resize, vectorize, and remove image backgrounds in a few clicks. No account, no fuss.</p>
+        <p class="intro-copy">Convert, resize, vectorize, remove backgrounds, and prepare Frame TV art in a few clicks. No account, no fuss.</p>
       </section>
 
       <section class="workspace" aria-label="Image conversion tools">
@@ -31,6 +31,9 @@
           </button>
           <button class="tool-tab" type="button" role="tab" id="tab-resize" aria-selected="false" aria-controls="tool-panel" data-operation="resize">
             <span class="tool-icon">⤢</span><span><strong>Resize image</strong><small>Fit to new dimensions</small></span><span class="tab-arrow">→</span>
+          </button>
+          <button class="tool-tab" type="button" role="tab" id="tab-frame" aria-selected="false" aria-controls="tool-panel" data-operation="frame">
+            <span class="tool-icon">▭</span><span><strong>Frame TV</strong><small>16:9 landscape JPEG</small></span><span class="tab-arrow">→</span>
           </button>
           <button class="tool-tab" type="button" role="tab" id="tab-svg" aria-selected="false" aria-controls="tool-panel" data-operation="svg">
             <span class="tool-icon">⌘</span><span><strong>PNG to SVG</strong><small>Trace transparent artwork</small></span><span class="tab-arrow">→</span>
@@ -65,6 +68,40 @@
               <button type="button" class="browse-button secondary" id="browse-folder">Choose folder</button>
             </span>
           </div>
+
+          <section class="art-browser" id="art-browser" aria-labelledby="art-browser-title" hidden>
+            <div class="art-browser-heading">
+              <h3 id="art-browser-title">Browse free public-domain art</h3>
+              <span>The Met · Art Institute of Chicago</span>
+            </div>
+            <p class="art-browser-copy">Search by theme or artist. The Met images can be added directly. For Art Institute works, open the museum page, download the image, then upload it above.</p>
+            <form class="art-search-form" id="art-search-form">
+              <div>
+                <label for="art-category">Category</label>
+                <div class="select-wrap">
+                  <select id="art-category">
+                    <option value="">All themes</option>
+                    <option value="christmas">Christmas</option>
+                    <option value="winter">Winter</option>
+                    <option value="landscapes">Landscapes</option>
+                    <option value="flowers">Flowers & plants</option>
+                    <option value="animals">Animals</option>
+                    <option value="still-life">Still life</option>
+                    <option value="portraits">Portraits</option>
+                  </select>
+                  <span aria-hidden="true">⌄</span>
+                </div>
+              </div>
+              <div>
+                <label for="art-query">Search terms</label>
+                <input id="art-query" type="search" maxlength="100" placeholder="e.g. snow, Monet">
+              </div>
+              <button class="browse-button" id="art-search-button" type="submit">Search catalogs</button>
+            </form>
+            <p class="art-status" id="art-status" role="status" aria-live="polite"></p>
+            <div class="art-grid" id="art-results"></div>
+            <button type="button" class="browse-button secondary art-load-more" id="art-load-more" hidden>Load more art</button>
+          </section>
 
           <div class="preview-row" id="preview-row" hidden>
             <span class="file-details"><strong id="file-name"></strong><small id="file-size"></small></span>
@@ -130,7 +167,7 @@
 
       <footer>
         <span>PIXELWORK <span class="footer-divider">/</span> IMAGE TOOLS</span>
-        <span>Simple tools. No external image service.</span>
+        <span>Your images stay local · Art search connects to museum APIs.</span>
       </footer>
     </main>
   </body>

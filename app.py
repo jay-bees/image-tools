@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
 from io import BytesIO
 import math
 from pathlib import Path
@@ -7,16 +9,18 @@ from pathlib import PurePosixPath
 import re
 from tempfile import SpooledTemporaryFile
 from threading import Lock
+from urllib.parse import urlparse
 import zipfile
 
 import cairosvg
 import cv2
 import numpy as np
+import requests
 import vtracer
 from defusedxml import ElementTree as SafeElementTree
 from defusedxml.common import DefusedXmlException
 from flask import Flask, jsonify, render_template, request, send_file
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from rembg import new_session, remove as rembg_remove
 from requests.exceptions import RequestException
 from werkzeug.exceptions import RequestEntityTooLarge
@@ -39,7 +43,26 @@ MAX_OUTLINE_PNG_PIXELS = 16_000_000
 MAX_UPLOAD_FILE_SIZE = 20 * 1024 * 1024
 MAX_BATCH_FILES = 100
 MAX_BATCH_OUTPUT_SIZE = 500 * 1024 * 1024
+FRAME_TV_MIN_WIDTH = 3472
+FRAME_TV_MIN_FACTOR = FRAME_TV_MIN_WIDTH // 16
 BACKGROUND_IMAGE_FORMATS = {"JPEG", "PNG", "WEBP"}
+MAX_ART_SEARCH_PAGE = 20
+ART_SEARCH_LIMIT = 20
+ART_CATEGORIES = {
+    "christmas": "Christmas",
+    "winter": "Winter",
+    "landscapes": "landscape",
+    "flowers": "flowers",
+    "animals": "animals",
+    "still-life": "still life",
+    "portraits": "portrait",
+}
+MET_SEARCH_URL = "https://collectionapi.metmuseum.org/public/collection/v1.1/search"
+AIC_SEARCH_URL = "https://api.artic.edu/api/v1/artworks/search"
+MUSEUM_HEADERS = {
+    "User-Agent": "Pixelwork/1.0 (+https://github.com/jay-bees/image-tools)",
+    "Accept": "application/json",
+}
 MAX_SVG_NUMBER = re.compile(r"[-+]?(?:\d*\.)?\d+(?:[eE][-+]?\d+)?")
 SVG_EXTERNAL_REFERENCE = re.compile(r"url\(\s*(['\"]?)(?!#)[^)]*\)", re.IGNORECASE)
 SVG_DIMENSION = re.compile(r"^\s*([-+]?(?:\d*\.)?\d+(?:[eE][-+]?\d+)?)(px|in|cm|mm|pt|pc)?\s*$")
@@ -71,6 +94,275 @@ def index():
 @app.get("/health")
 def health():
     return jsonify(status="ok")
+
+
+@app.get("/api/art/search")
+def search_public_art():
+    query = request.args.get("q", "").strip()
+    category = request.args.get("category", "").strip()
+    try:
+        page = int(request.args.get("page", "1"))
+    except ValueError:
+        return jsonify(error="Choose a valid art search page."), 400
+    if len(query) > 100:
+        return jsonify(error="Search text must be 100 characters or fewer."), 400
+    if category and category not in ART_CATEGORIES:
+        return jsonify(error="Choose a supported art category."), 400
+    if not query and not category:
+        return jsonify(error="Enter a search term or choose a category."), 400
+    if not 1 <= page <= MAX_ART_SEARCH_PAGE:
+        return jsonify(error=f"Art search pages must be between 1 and {MAX_ART_SEARCH_PAGE}."), 400
+
+    results = []
+    errors = []
+    has_more = False
+    catalog_failures = 0
+    try:
+        met_results, met_has_more, met_warning = _search_met(query, category, page)
+        results.extend(met_results)
+        has_more = has_more or met_has_more
+        if met_warning:
+            errors.append({"source": "The Met", "message": met_warning})
+    except MuseumAPIError:
+        app.logger.warning("The Met public-art search failed.")
+        catalog_failures += 1
+        errors.append({"source": "The Met", "message": "The Met search is temporarily unavailable."})
+
+    try:
+        aic_results, aic_has_more = _search_aic(query, category, page)
+        results.extend(aic_results)
+        has_more = has_more or aic_has_more
+    except MuseumAPIError:
+        app.logger.warning("The Art Institute of Chicago public-art search failed.")
+        catalog_failures += 1
+        errors.append({
+            "source": "Art Institute of Chicago",
+            "message": "Art Institute search is temporarily unavailable.",
+        })
+
+    if catalog_failures == 2:
+        return jsonify(error="Both art catalogs are unavailable.", errors=errors), 502
+    return jsonify(results=results, errors=errors, has_more=has_more)
+
+
+@app.get("/api/artworks/met/<int:object_id>")
+def get_met_artwork(object_id: int):
+    try:
+        details = _request_met_object(object_id)
+    except MuseumAPIError:
+        app.logger.warning("The Met could not verify artwork %s.", object_id)
+        return jsonify(error="The Met could not verify this artwork. Try again later."), 503
+    if details.get("isPublicDomain") is not True:
+        return jsonify(error="This artwork is not marked public domain by The Met."), 404
+    image_url = _met_image_url(details.get("primaryImage"))
+    if not image_url:
+        return jsonify(error="This artwork does not have a supported public image."), 404
+    try:
+        image_data, extension, mimetype = _download_met_image(image_url)
+    except MuseumAPIError as error:
+        return jsonify(error=str(error)), 502
+    safe_title = secure_filename(str(details.get("title") or "")) or "met-artwork"
+    return send_file(
+        BytesIO(image_data),
+        mimetype=mimetype,
+        as_attachment=True,
+        download_name=f"{safe_title}.{extension}",
+    )
+
+
+class MuseumAPIError(RuntimeError):
+    pass
+
+
+def _museum_json(url: str, params: dict | None = None) -> dict:
+    try:
+        response = requests.get(
+            url,
+            params=params,
+            headers=MUSEUM_HEADERS,
+            timeout=(4, 12),
+            allow_redirects=False,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (RequestException, ValueError) as error:
+        raise MuseumAPIError("The museum service could not be reached.") from error
+    if not isinstance(payload, dict):
+        raise MuseumAPIError("The museum service returned invalid data.")
+    return payload
+
+
+def _request_met_object(object_id: int) -> dict:
+    return _museum_json(
+        f"https://collectionapi.metmuseum.org/public/collection/v1/objects/{object_id}"
+    )
+
+
+@lru_cache(maxsize=512)
+def _met_object_details(object_id: int) -> dict:
+    return _request_met_object(object_id)
+
+
+def _met_image_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    parsed = urlparse(value)
+    if parsed.scheme != "https" or parsed.hostname != "images.metmuseum.org":
+        return None
+    return value
+
+
+def _museum_search_term(query: str, category: str) -> str:
+    category_term = ART_CATEGORIES.get(category, "")
+    return " ".join(part for part in (category_term, query) if part).strip()
+
+
+@lru_cache(maxsize=128)
+def _search_met(query: str, category: str, page: int) -> tuple[list[dict], bool, str | None]:
+    offset = (page - 1) * ART_SEARCH_LIMIT
+    params = {
+        "q": _museum_search_term(query, category),
+        "hasImages": "true",
+        "limit": ART_SEARCH_LIMIT,
+        "offset": offset,
+    }
+    if category and not query:
+        params["tags"] = "true"
+    payload = _museum_json(MET_SEARCH_URL, params)
+    object_ids = payload.get("objectIDs")
+    if object_ids is None:
+        object_ids = []
+    if not isinstance(object_ids, list):
+        raise MuseumAPIError("The Met returned invalid search results.")
+    object_ids = [
+        object_id for object_id in object_ids[:ART_SEARCH_LIMIT]
+        if type(object_id) is int and object_id > 0
+    ]
+    details_by_id = {}
+    failures = 0
+    if object_ids:
+        with ThreadPoolExecutor(max_workers=min(4, len(object_ids))) as executor:
+            futures = {
+                executor.submit(_met_object_details, object_id): object_id
+                for object_id in object_ids
+            }
+            for future in as_completed(futures):
+                try:
+                    details_by_id[futures[future]] = future.result()
+                except MuseumAPIError:
+                    failures += 1
+
+    results = []
+    for object_id in object_ids:
+        details = details_by_id.get(object_id, {})
+        image_url = _met_image_url(details.get("primaryImage"))
+        if details.get("isPublicDomain") is not True or not image_url:
+            continue
+        thumbnail = _met_image_url(details.get("primaryImageSmall")) or image_url
+        detail_url = details.get("objectURL")
+        if (
+            not isinstance(detail_url, str)
+            or urlparse(detail_url).scheme != "https"
+            or urlparse(detail_url).hostname != "www.metmuseum.org"
+        ):
+            detail_url = f"https://www.metmuseum.org/art/collection/search/{object_id}"
+        results.append({
+            "provider": "met",
+            "id": object_id,
+            "title": str(details.get("title") or "Untitled"),
+            "artist": str(details.get("artistDisplayName") or "Unknown artist"),
+            "date": str(details.get("objectDate") or ""),
+            "detail_url": detail_url,
+            "thumbnail": thumbnail,
+        })
+    total = payload.get("total")
+    has_more = type(total) is int and offset + len(object_ids) < total
+    warning = "Some Met records could not be verified and were omitted." if failures else None
+    return results, has_more, warning
+
+
+@lru_cache(maxsize=128)
+def _search_aic(query: str, category: str, page: int) -> tuple[list[dict], bool]:
+    params = {
+        "q": _museum_search_term(query, category),
+        "limit": ART_SEARCH_LIMIT,
+        "page": page,
+        "fields": "id,title,artist_title,image_id,is_public_domain,date_display,thumbnail",
+        "query[term][is_public_domain]": "true",
+    }
+    payload = _museum_json(AIC_SEARCH_URL, params)
+    data = payload.get("data")
+    if data is None:
+        data = []
+    if not isinstance(data, list):
+        raise MuseumAPIError("The Art Institute returned invalid search results.")
+    results = []
+    for artwork in data:
+        if not isinstance(artwork, dict) or artwork.get("is_public_domain") is not True:
+            continue
+        artwork_id = artwork.get("id")
+        image_id = artwork.get("image_id")
+        if not isinstance(artwork_id, int) or artwork_id <= 0 or not isinstance(image_id, str) or not image_id:
+            continue
+        thumbnail_data = artwork.get("thumbnail")
+        thumbnail = thumbnail_data.get("lqip") if isinstance(thumbnail_data, dict) else None
+        if not isinstance(thumbnail, str) or not thumbnail.startswith(
+            ("data:image/jpeg;base64,", "data:image/png;base64,", "data:image/gif;base64,")
+        ) or len(thumbnail) > 64_000:
+            thumbnail = None
+        results.append({
+            "provider": "aic",
+            "id": artwork_id,
+            "title": str(artwork.get("title") or "Untitled"),
+            "artist": str(artwork.get("artist_title") or "Unknown artist"),
+            "date": str(artwork.get("date_display") or ""),
+            "detail_url": f"https://www.artic.edu/artworks/{artwork_id}",
+            "thumbnail": thumbnail,
+        })
+    pagination = payload.get("pagination") or {}
+    total_pages = pagination.get("total_pages") if isinstance(pagination, dict) else None
+    has_more = type(total_pages) is int and page < total_pages
+    return results, has_more
+
+
+def _download_met_image(image_url: str) -> tuple[bytes, str, str]:
+    try:
+        with requests.get(
+            image_url,
+            headers={**MUSEUM_HEADERS, "Accept": "image/jpeg,image/png,image/webp"},
+            timeout=(4, 15),
+            stream=True,
+            allow_redirects=False,
+        ) as response:
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+            if content_type not in {"image/jpeg", "image/png", "image/webp"}:
+                raise MuseumAPIError("The Met returned an unsupported image format.")
+            content_length = response.headers.get("Content-Length")
+            if content_length and int(content_length) > MAX_UPLOAD_FILE_SIZE:
+                raise MuseumAPIError("The selected artwork exceeds the 20 MB image limit.")
+            image_chunks = []
+            total_size = 0
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                total_size += len(chunk)
+                if total_size > MAX_UPLOAD_FILE_SIZE:
+                    raise MuseumAPIError("The selected artwork exceeds the 20 MB image limit.")
+                image_chunks.append(chunk)
+    except MuseumAPIError:
+        raise
+    except (RequestException, ValueError) as error:
+        raise MuseumAPIError("The Met artwork image could not be downloaded.") from error
+
+    image_data = b"".join(image_chunks)
+    try:
+        image = _read_image(image_data)
+    except ValueError as error:
+        raise MuseumAPIError("The Met returned an invalid image.") from error
+    formats = {"JPEG": ("jpg", "image/jpeg"), "PNG": ("png", "image/png"), "WEBP": ("webp", "image/webp")}
+    if image.format not in formats:
+        raise MuseumAPIError("The Met returned an unsupported image format.")
+    extension, mimetype = formats[image.format]
+    return image_data, extension, mimetype
 
 
 def _background_session():
@@ -116,6 +408,31 @@ def _read_image(image_data):
 def _download_name(filename: str, suffix: str) -> str:
     safe_name = secure_filename(Path(filename or "image").stem) or "image"
     return f"{safe_name}.{suffix}"
+
+
+def _frame_tv_image(image: Image.Image) -> Image.Image:
+    image = ImageOps.exif_transpose(image)
+    width, height = image.size
+    if width <= height:
+        raise ValueError("Frame TV images must be landscape (width greater than height).")
+
+    if width * 9 > height * 16:
+        crop_width = height * 16 / 9
+        crop_left = (width - crop_width) / 2
+        crop_box = (crop_left, 0, crop_left + crop_width, height)
+        crop_height = height
+    else:
+        crop_height = width * 9 / 16
+        crop_top = (height - crop_height) / 2
+        crop_box = (0, crop_top, width, crop_top + crop_height)
+        crop_width = width
+
+    scale_factor = max(
+        FRAME_TV_MIN_FACTOR,
+        math.floor(min(crop_width / 16, crop_height / 9)),
+    )
+    output_size = (scale_factor * 16, scale_factor * 9)
+    return image.crop(crop_box).resize(output_size, Image.Resampling.LANCZOS)
 
 
 def _svg_dimension(value: str | None, fallback: float) -> float:
@@ -321,6 +638,7 @@ def _process_image(image_data: bytes, filename: str, operation: str) -> tuple[by
             raise ValueError("The PNG could not be vectorized. Try a smaller or simpler image.") from None
         return svg.encode("utf-8"), _download_name(filename, "svg"), "image/svg+xml"
 
+    download_extension: str | None = None
     if operation == "resize":
         try:
             width = int(request.form.get("width", ""))
@@ -331,6 +649,10 @@ def _process_image(image_data: bytes, filename: str, operation: str) -> tuple[by
             raise ValueError(f"Width and height must be between 1 and {MAX_RESIZE_DIMENSION} pixels.")
         image.thumbnail((width, height), Image.Resampling.LANCZOS)
         output_format = request.form.get("format", "png").lower()
+    elif operation == "frame_tv":
+        image = _frame_tv_image(image)
+        output_format = "jpeg"
+        download_extension = "jpg"
     elif operation == "format":
         output_format = request.form.get("format", "").lower()
     else:
@@ -347,12 +669,12 @@ def _process_image(image_data: bytes, filename: str, operation: str) -> tuple[by
         image = background
 
     output = BytesIO()
-    save_options = {"quality": 90} if pil_format in ("JPEG", "WEBP") else {}
+    save_options = {"quality": 95 if operation == "frame_tv" else 90} if pil_format in ("JPEG", "WEBP") else {}
     try:
         image.save(output, format=pil_format, **save_options)
     except (OSError, ValueError):
         raise ValueError("The image could not be saved in that format.") from None
-    return output.getvalue(), _download_name(filename, output_format), mimetype
+    return output.getvalue(), _download_name(filename, download_extension or output_format), mimetype
 
 
 def _archive_path(relative_path: str, output_filename: str) -> str:

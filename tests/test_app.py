@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
-from app import _background_cutout, app
+from app import MuseumAPIError, _background_cutout, _search_aic, _search_met, app
 
 
 def png_bytes(mode="RGBA", color=(40, 120, 80, 255), size=(20, 20)):
@@ -123,6 +123,193 @@ class ImageToolTests(unittest.TestCase):
         self.assertIn(b"Choose folder", response.data)
         self.assertIn(b"transparent raster", response.data)
         self.assertIn(b"Background remover", response.data)
+        self.assertIn(b"Frame TV", response.data)
+        self.assertIn(b"Browse free public-domain art", response.data)
+
+    def test_art_search_requires_query_or_category(self):
+        response = self.client.get("/api/art/search")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("search term or choose a category", response.get_json()["error"])
+
+    def test_met_search_only_returns_verified_public_domain_images(self):
+        details = {
+            101: {
+                "isPublicDomain": True,
+                "primaryImage": "https://images.metmuseum.org/example.jpg",
+                "primaryImageSmall": "https://images.metmuseum.org/example-small.jpg",
+                "title": "Public work",
+                "artistDisplayName": "Artist",
+                "objectDate": "1900",
+            },
+            102: {
+                "isPublicDomain": True,
+                "primaryImage": "https://example.com/not-a-museum-image.jpg",
+                "title": "Untrusted image URL",
+            },
+            103: {
+                "isPublicDomain": False,
+                "primaryImage": "https://images.metmuseum.org/private.jpg",
+                "title": "Not public domain",
+            },
+        }
+        with patch("app._museum_json", return_value={"objectIDs": [101, 102, 103], "total": 3}) as search, patch(
+            "app._met_object_details",
+            side_effect=lambda object_id: details[object_id],
+        ):
+            results, has_more, warning = _search_met("", "christmas", 1)
+
+        self.assertEqual([item["id"] for item in results], [101])
+        self.assertEqual(results[0]["thumbnail"], "https://images.metmuseum.org/example-small.jpg")
+        self.assertFalse(has_more)
+        self.assertIsNone(warning)
+        self.assertEqual(search.call_args.args[0], "https://collectionapi.metmuseum.org/public/collection/v1.1/search")
+        self.assertEqual(search.call_args.args[1]["tags"], "true")
+
+    def test_aic_search_filters_public_domain_and_image_metadata(self):
+        payload = {
+            "data": [
+                {
+                    "id": 201,
+                    "title": "Open work",
+                    "artist_title": "Artist",
+                    "image_id": "abc-123",
+                    "is_public_domain": True,
+                    "thumbnail": {"lqip": "data:image/gif;base64,YQ=="},
+                },
+                {
+                    "id": 202,
+                    "image_id": "private",
+                    "is_public_domain": False,
+                },
+                {
+                    "id": 203,
+                    "image_id": None,
+                    "is_public_domain": True,
+                },
+            ],
+            "pagination": {"total_pages": 2},
+        }
+        with patch("app._museum_json", return_value=payload) as search:
+            results, has_more = _search_aic("winter", "", 1)
+
+        self.assertEqual([item["id"] for item in results], [201])
+        self.assertEqual(results[0]["thumbnail"], "data:image/gif;base64,YQ==")
+        self.assertTrue(has_more)
+        self.assertEqual(search.call_args.args[0], "https://api.artic.edu/api/v1/artworks/search")
+        self.assertEqual(search.call_args.args[1]["query[term][is_public_domain]"], "true")
+
+    def test_art_search_returns_partial_results_with_source_error(self):
+        with patch(
+            "app._search_met",
+            return_value=([{"provider": "met", "id": 101}], False, None),
+        ), patch("app._search_aic", side_effect=MuseumAPIError):
+            response = self.client.get("/api/art/search?category=christmas")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([item["id"] for item in response.get_json()["results"]], [101])
+        self.assertEqual(response.get_json()["errors"][0]["source"], "Art Institute of Chicago")
+
+    def test_met_artwork_route_rejects_non_public_domain_object(self):
+        with patch("app._request_met_object", return_value={"isPublicDomain": False}) as lookup, patch(
+            "app.requests.get"
+        ) as download:
+            response = self.client.get("/api/artworks/met/101")
+
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("not marked public domain", response.get_json()["error"])
+        lookup.assert_called_once_with(101)
+        download.assert_not_called()
+
+    def test_met_artwork_route_downloads_reverified_public_domain_image(self):
+        with patch(
+            "app._request_met_object",
+            return_value={
+                "isPublicDomain": True,
+                "primaryImage": "https://images.metmuseum.org/public.jpg",
+                "title": "Public Artwork",
+            },
+        ), patch("app._download_met_image", return_value=(png_bytes(), "png", "image/png")) as download:
+            response = self.client.get("/api/artworks/met/101")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "image/png")
+        self.assertTrue(response.headers["Content-Disposition"].endswith("Public_Artwork.png"))
+        download.assert_called_once_with("https://images.metmuseum.org/public.jpg")
+
+    def test_frame_tv_preserves_compliant_dimensions_as_jpeg(self):
+        for size in ((3488, 1962), (3504, 1971), (3840, 2160)):
+            with self.subTest(size=size):
+                response = self.post_image(
+                    "frame_tv",
+                    png_bytes(size=size),
+                    filename="art.png",
+                    format="png",
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.mimetype, "image/jpeg")
+                self.assertTrue(response.headers["Content-Disposition"].endswith("art.jpg"))
+                with Image.open(io.BytesIO(response.data)) as result:
+                    self.assertEqual(result.format, "JPEG")
+                    self.assertEqual(result.size, size)
+                    self.assertEqual(result.width // 16, result.height // 9)
+
+    def test_frame_tv_center_crops_and_upscales_to_minimum_dimensions(self):
+        source = Image.new("RGB", (100, 80), "#d02020")
+        draw = ImageDraw.Draw(source)
+        draw.rectangle((0, 0, 99, 10), fill="#2040d0")
+        draw.rectangle((0, 69, 99, 79), fill="#20d040")
+        stream = io.BytesIO()
+        source.save(stream, format="PNG")
+
+        response = self.post_image(
+            "frame_tv",
+            stream.getvalue(),
+            filename="small.png",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        with Image.open(io.BytesIO(response.data)) as result:
+            self.assertEqual(result.size, (3472, 1953))
+            self.assertEqual(result.width // 16, result.height // 9)
+            top_edge = result.convert("RGB").getpixel((1000, 0))
+            self.assertGreater(top_edge[0], 150)
+            self.assertLess(top_edge[2], 80)
+
+    def test_frame_tv_corrects_3840_by_2161_to_exact_4k_ratio(self):
+        response = self.post_image(
+            "frame_tv",
+            png_bytes(size=(3840, 2161)),
+            filename="near-4k.png",
+        )
+        self.assertEqual(response.status_code, 200)
+        with Image.open(io.BytesIO(response.data)) as result:
+            self.assertEqual(result.size, (3840, 2160))
+            self.assertEqual(result.width // 16, result.height // 9)
+
+    def test_frame_tv_rejects_portrait_images(self):
+        response = self.post_image(
+            "frame_tv",
+            png_bytes(size=(20, 40)),
+            filename="portrait.png",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("landscape", response.get_json()["error"])
+
+    def test_frame_tv_batch_downloads_jpg_files_in_a_zip(self):
+        response = self.post_batch(
+            "frame_tv",
+            [
+                ("art/first.png", png_bytes(size=(100, 80))),
+                ("art/second.png", png_bytes(color=(120, 40, 80, 255), size=(100, 80))),
+            ],
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "application/zip")
+        with zipfile.ZipFile(io.BytesIO(response.data)) as archive:
+            self.assertEqual(archive.namelist(), ["art/first.jpg", "art/second.jpg"])
+            with Image.open(io.BytesIO(archive.read("art/first.jpg"))) as result:
+                self.assertEqual(result.format, "JPEG")
+                self.assertEqual(result.size, (3472, 1953))
 
     @patch("app._background_cutout")
     def test_background_removal_returns_transparent_png(self, remove_cutout):

@@ -1,11 +1,13 @@
 # Pixelwork image tools
 
-A Docker-ready web app for image conversion, vectorization, and background removal. Processing uses this app's server and browser only; no external image-processing service is used.
+A Docker-ready web app for image conversion, vectorization, and background removal. User uploads are processed by this app's server and browser. The Frame TV art browser contacts public museum catalog APIs.
 
 ## Tools
 
 - **Convert format:** PNG, JPEG, and WebP output.
 - **Resize image:** Fit an image within a maximum width and height while preserving its aspect ratio.
+- **Frame TV:** Center-crop landscape photos to 16:9 and export JPEGs with width = 16 × n and height = 9 × n. Output is at least 3,472 × 1,953 pixels; small sources are upscaled and larger sources use the largest compliant dimensions they can support. Multiple files and folders export together in a ZIP.
+- **Frame TV art browser:** Search The Met and the Art Institute of Chicago by theme or free text. Results are limited to works marked public domain. The Met images can be added directly; for Art Institute works, open the museum page, download the image, then upload it to Pixelwork.
 - **Transparent PNG to SVG:** Vectorize transparent PNG artwork with VTracer. This creates vector paths; it does not embed the original PNG in an SVG wrapper.
 - **Dashed outline:** Extract the silhouette from a transparent PNG or vector SVG and export a dashed SVG or transparent PNG. Dash length, gap, color, and width can be adjusted.
 - **Background remover:** Create a transparent PNG cutout from a JPEG, PNG, or WebP photo. A restore brush lets you paint original pixels back into areas that should remain visible. This interactive tool processes one photo at a time; the cutout is generated on the server and brush edits/download happen in your browser.
@@ -15,6 +17,8 @@ All tools except the interactive background remover support multiple files and f
 JPEG output flattens transparent areas onto white.
 
 The background remover uses the CPU-based U2Net model. The first removal downloads the model from the rembg GitHub release, so the server needs internet access on first use. Docker Compose stores the downloaded model in the `background-models` named volume so it is reused after container restarts and rebuilds. The model is not bundled in the Docker image.
+
+The art browser sends search terms to The Met and the Art Institute APIs. The Met's public-domain images are downloaded by the app when selected. The Art Institute catalog is searchable, but its image endpoint denies direct app downloads; use its source-page link to download a work manually and then upload it. The app does not disguise these requests as coming from the museum.
 
 ## Run with Docker Compose
 
@@ -56,4 +60,4 @@ python -m unittest discover -s tests
 
 ## Privacy and deployment
 
-Image inference and conversion run inside the server/container. The background remover's restore brush and final PNG download run in the user's browser; images are not sent to a third-party image service. Do not expose this service publicly without adding appropriate authentication, TLS termination, and deployment-level rate limiting.
+Image inference and conversion run inside the server/container. The background remover's restore brush and final PNG download run in the user's browser. User-uploaded images are not sent to the museum catalogs; art search and selected public-domain artwork retrieval do contact those providers. Do not expose this service publicly without adding appropriate authentication, TLS termination, and deployment-level rate limiting.
